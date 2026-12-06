@@ -75,8 +75,8 @@ function newScope(parent) {
   scopes.push(scope);
   return { ...scope, key };
 }
-function register(context, plugin, name) {
-  const ctx = context.extend({ [entryKey]: { options: { name: plugin } } });
+function register(context, plugin, name, config) {
+  const ctx = context.extend({ [entryKey]: { options: { name: plugin, config } } });
   const dispose = ctx.tools.register(definition(name));
   return { ctx, dispose };
 }
@@ -304,71 +304,118 @@ try {
     for (let attempt = 0; attempt < 30 && !promptRoot.get('systemPrompt'); attempt += 1) await new Promise(setImmediate);
     const promptService = promptRoot.get('systemPrompt');
     assert.ok(promptService, 'real SystemPrompt mounted');
+    const promptRegistry = promptRoot.plugin(Registry);
+    await promptRegistry.inertia;
+    const promptTools = promptRoot.get('tools');
+    promptTools.setExecutor({
+      describe: (definitions) => ({ schemas: definitions.map(({ name, description, parameters }) => ({ name, description, parameters })) }),
+    });
+    const idaTool = 'mcp__ida__lookup';
+    const sharedResourceTools = ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'];
+    register(promptRoot, '@deepseek-ai/dsh-mcp-client', idaTool, { serverName: 'ida' });
+    for (const name of sharedResourceTools) register(promptRoot, '@deepseek-ai/dsh-mcp-resources', name);
     const promptOrder = promptService.getSectionOrder('MCP_SERVERS');
-    const UPSTREAM = '## MCP resource servers\n\n'
-      + 'Use list_mcp_resources, list_mcp_resource_templates, or read_mcp_resource with one of these names '
-      + 'as the server argument: ["ida","yakit"].';
+    const servers = ['ida', 'yakit'];
+    const serverSection = (server, text) => promptService.section({
+      name: `mcp:${server}`, order: promptOrder, interpolate: false, text: () => `### MCP server: ${server}\n\n${text}`,
+    });
     // 与 dsh-mcp-resources / dsh-mcp-client 相同的注册方式：全局作用域 section。
     const disposeSections = [
       promptService.section({
         name: 'mcp-resource-servers', order: promptOrder, interpolate: false,
-        text: () => UPSTREAM,
+        text: () => '## MCP resource servers\n\n'
+          + 'Use list_mcp_resources, list_mcp_resource_templates, or read_mcp_resource with one of these names '
+          + `as the server argument: ${JSON.stringify(servers)}.`,
       }),
-      promptService.section({
-        name: 'mcp:ida', order: promptOrder, interpolate: false,
-        text: () => '### MCP server: ida\n\nIDA Pro reverse engineering.',
-      }),
-      promptService.section({
-        name: 'mcp:yakit', order: promptOrder, interpolate: false,
-        text: () => '### MCP server: yakit\n\nYakit platform.',
-      }),
+      serverSection('ida', 'Fixture with tools.'),
+      serverSection('yakit', 'Fixture with resources only.'),
     ];
     let promptOwner;
-    const promptOwnerFiber = promptRoot.plugin({ apply(ctx) { promptOwner = ctx; } });
+    const promptOwnerFiber = promptRoot.plugin({ inject: ['tools'], apply(ctx) { promptOwner = ctx; } });
     await promptOwnerFiber.inertia;
     const mcpScopeKey = {};
     const mcpScope = createScope(promptOwner, mcpScopeKey);
     const mcpAgent = Object.assign(mcpScopeKey, { ctx: mcpScope.ctx });
     const disposeProvides = [
-      promptRoot.provide('tools', {
-        schemas: () => [{ name: 'read', description: 'read file' }],
-        get: () => undefined,
-        restrict: () => () => {},
-      }),
       promptRoot.provide('agentPresets', { composedPreset: () => 'reviewer' }),
-      promptRoot.provide('mcpManager', { list: () => [{ name: 'ida' }, { name: 'yakit' }] }),
+      promptRoot.provide('mcpManager', { list: () => servers.map((name) => ({ name })) }),
       promptRoot.provide('configEditor', { entries: () => [] }),
       promptRoot.provide('agents', { list: () => [mcpAgent] }),
     ];
+    async function assembleStep() {
+      const toolSet = await promptTools.resolve({ agent: mcpAgent, signal: new AbortController().signal });
+      try {
+        return await promptService.assemble({ scope: mcpScopeKey, toolSet });
+      } finally {
+        toolSet.dispose();
+      }
+    }
+    let promptPolicyFiber;
     try {
       const denyConfig = Host.normalizeConfig({
         roles: { reviewer: { mode: 'open', groups: { '@mcp/ida': 'off', '@mcp/yakit': 'off' } } },
       });
       assert.equal(Host.applyAgentPolicy(promptRoot, mcpAgent, denyConfig), true);
-      const denied = renderPrompt(await promptService.assemble({ scope: mcpScopeKey }));
+      const denied = renderPrompt(await assembleStep());
       assert.ok(!denied.includes('### MCP server:'), 'server descriptions dropped: ' + JSON.stringify(denied));
       assert.ok(!denied.includes('## MCP resource servers'), 'server-name listing dropped');
       const allowIda = Host.normalizeConfig({
         roles: { reviewer: { mode: 'open', groups: { '@mcp/ida': 'on', '@mcp/yakit': 'off' } } },
       });
       assert.equal(Host.applyAgentPolicy(promptRoot, mcpAgent, allowIda, { force: true }), true);
-      const partial = renderPrompt(await promptService.assemble({ scope: mcpScopeKey }));
+      const partial = renderPrompt(await assembleStep());
       assert.ok(partial.includes('### MCP server: ida'), 'ida description kept');
       assert.ok(partial.includes('"ida"'), 'ida listed');
       assert.ok(!partial.includes('yakit'), 'yakit fully hidden');
+      // A separate DSH restriction removes a whole MCP group's tools and one shared resource tool.
+      Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({}), { force: true });
+      const removeExtraMask = mcpAgent.ctx.tools.restrict({ deny: [idaTool, 'list_mcp_resources'] });
+      try {
+        const step = await assembleStep();
+        assert.deepEqual(step.tools.map((tool) => tool.name).sort(), sharedResourceTools.slice(1).sort());
+        const text = renderPrompt(step);
+        assert.ok(!text.includes('ida'), 'instructions and listing follow the actual step admission');
+        assert.ok(!text.includes('list_mcp_resources'), 'the list does not recommend a masked resource tool');
+        assert.ok(text.includes('["yakit"]') && text.includes('read_mcp_resource'), 'resource-only server stays listed');
+      } finally {
+        removeExtraMask();
+      }
+      console.log('PASS registry: MCP prompt respects the step tool set after other restrictions');
+
       // 未接管的作用域保持宿主默认行为。
       const untouched = renderPrompt(await promptService.assemble({}));
       assert.ok(untouched.includes('["ida","yakit"]') && untouched.includes('### MCP server: yakit'), 'unmanaged scopes keep host behavior');
       // 逃生开关解除后恢复宿主提示词。
       Host.liftAllRestrictions(promptRoot);
-      const restored = renderPrompt(await promptService.assemble({ scope: mcpScopeKey }));
+      const restored = renderPrompt(await assembleStep());
       assert.ok(restored.includes('["ida","yakit"]'), 'lift restores the host prompt');
       console.log('PASS registry: scoped MCP prompt filtering on the real SystemPrompt assembly');
+
+      const promptPlugin = { inject: ['tools'], apply: applyExposure };
+      const rule = { roles: { reviewer: { mode: 'open', groups: { '@mcp/late-library': 'off' } } } };
+      promptPolicyFiber = promptRoot.plugin(promptPlugin, rule);
+      await promptPolicyFiber.inertia;
+      // Recreate the agent's policy in the managed plugin after the earlier reset.
+      const policyContext = promptPolicyFiber.ctx;
+      Host.applyAgentPolicy(policyContext, mcpAgent, Host.normalizeConfig(rule), { force: true });
+      const revision = promptTools.catalogRevision;
+      servers.push('late-library');
+      disposeSections.push(serverSection('late-library', 'Only instructions and resources.'));
+      assert.ok(!renderPrompt(await assembleStep()).includes('late-library'), 'existing session hides the newly connected server');
+      assert.equal(promptTools.catalogRevision, revision, 'an instructions-only server does not register tools');
+      await promptPolicyFiber.dispose();
+      assert.ok(renderPrompt(await assembleStep()).includes('late-library'), 'policy unload restores host behavior');
+      promptPolicyFiber = promptRoot.plugin(promptPlugin, {});
+      await promptPolicyFiber.inertia;
+      assert.ok(!renderPrompt(await assembleStep()).includes('late-library'), 'reload restores prompt-only policies');
+      console.log('PASS registry: prompt-only policy handles late servers and survives plugin reload');
     } finally {
+      await promptPolicyFiber?.dispose();
       for (const dispose of disposeProvides.reverse()) dispose();
       for (const offSection of disposeSections.reverse()) offSection();
       await mcpScope.dispose();
       await promptOwnerFiber.dispose();
+      await promptRegistry.dispose();
       await promptFiber.dispose();
       await promptRoot.fiber.dispose();
     }

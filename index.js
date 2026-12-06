@@ -28,6 +28,7 @@
 
 import { createHash } from 'node:crypto';
 import { MCP_SERVER_NAME, providerGroup } from './providers.js';
+import { readSessionPolicy, sessionPolicyPath, writeSessionPolicy } from './session-policy.js';
 
 const TAG = '[dsh-tool-exposure]';
 
@@ -417,7 +418,7 @@ function resolveRolePolicy(config, roleId, index) {
   const groupOverrides = entry === null ? {} : entry.groups;
   const toolOverrides = entry === null ? {} : entry.tools;
   const visible = new Set();
-  const visiblePerGroup = new Map();
+  const hidden = new Set();
   for (const name of index.managed) {
     const groupId = index.owner.get(name);
     let isVisible = mode !== 'allow';
@@ -427,14 +428,10 @@ function resolveRolePolicy(config, roleId, index) {
     const toolValue = toolOverrides[name];
     if (toolValue === 'on') isVisible = true;
     else if (toolValue === 'off') isVisible = false;
-    if (isVisible) {
-      visible.add(name);
-      visiblePerGroup.set(groupId, (visiblePerGroup.get(groupId) ?? 0) + 1);
-    }
+    (isVisible ? visible : hidden).add(name);
   }
-  const hidden = new Set();
-  for (const name of index.managed) if (!visible.has(name)) hidden.add(name);
   const serverPrompts = new Map();
+  const serverTools = new Map();
   for (const group of index.groups) {
     if (group.kind !== 'mcp' || typeof group.id !== 'string' || !group.id.startsWith('@mcp/')) continue;
     const server = group.id.slice(5);
@@ -443,10 +440,22 @@ function resolveRolePolicy(config, roleId, index) {
     const groupValue = groupOverrides[group.id];
     if (groupValue === 'on') groupVisible = true;
     else if (groupValue === 'off') groupVisible = false;
-    if (group.tools.length > 0 && (visiblePerGroup.get(group.id) ?? 0) === 0) groupVisible = false;
+    if (group.tools.length > 0) {
+      const allowed = group.tools.filter((name) => visible.has(name));
+      serverTools.set(server, allowed);
+      if (allowed.length === 0) groupVisible = false;
+    }
     serverPrompts.set(server, groupVisible);
   }
-  return { mode, configured: entry !== null, visible, hidden, serverPrompts };
+  // A server can start providing instructions or resources without changing the tool registry.
+  if (config.discovery) {
+    for (const [id, value] of Object.entries(groupOverrides)) {
+      if (!id.startsWith('@mcp/')) continue;
+      const server = id.slice(5);
+      if (MCP_SERVER_NAME.test(server) && !serverPrompts.has(server)) serverPrompts.set(server, value === 'on');
+    }
+  }
+  return { mode, configured: entry !== null, visible, hidden, serverPrompts, serverTools };
 }
 
 /* ------------------------------------------------------------------ */
@@ -501,19 +510,21 @@ function toolVisibleInView(view, name) {
 }
 
 /** 策略视图里单个服务器的提示词可见性（未成组的服务器按 mode 回退）。 */
-function serverVisibleInView(view, server) {
+function serverVisibleInView(view, server, admittedTools) {
   if (typeof server !== 'string') return false;
-  const state = view.serverPrompts.get(server);
-  return state === undefined ? view.mode !== 'allow' : state;
+  if (!(view.serverPrompts.get(server) ?? (view.mode !== 'allow'))) return false;
+  const candidates = view.serverTools?.get(server);
+  return !admittedTools || candidates === undefined || candidates.some((name) => admittedTools.has(name));
 }
 
 /**
  * 重写服务器名单 section 的文本：剔除隐藏的服务器名，只点名可见的资源工具。
  * 返回原文本表示无需改动（保持 KV cache 逐字节一致）；null 表示整节删除。
  */
-function rebuildResourceSection(text, view) {
+function rebuildResourceSection(text, view, admittedTools) {
   if (typeof text !== 'string' || text === '') return text;
-  const visibleTools = RESOURCE_TOOLS.filter((name) => toolVisibleInView(view, name));
+  const visibleTools = RESOURCE_TOOLS.filter((name) =>
+    toolVisibleInView(view, name) && (admittedTools?.has(name) ?? true));
   if (visibleTools.length === 0) return null;
   const listing = / as the server argument: (\[.*\])\.$/.exec(text);
   if (listing === null) return text;
@@ -524,7 +535,7 @@ function rebuildResourceSection(text, view) {
     return text;
   }
   if (!Array.isArray(names)) return text;
-  const filtered = names.filter((name) => typeof name === 'string' && serverVisibleInView(view, name)).sort();
+  const filtered = names.filter((name) => serverVisibleInView(view, name, admittedTools)).sort();
   if (filtered.length === 0) return null;
   if (filtered.length === names.length && visibleTools.length === RESOURCE_TOOLS.length) return text;
   return resourceSectionText(visibleTools, filtered);
@@ -534,11 +545,12 @@ function rebuildResourceSection(text, view) {
  * 裁剪一次组装结果中的 MCP section。只读不改输入对象；没有变化时原样返回。
  * 过滤失败按宿主原样放行（fail-open），不让提示词裁剪拖垮请求。
  */
-function filterMcpPresentation(assembly, view) {
+function filterMcpPresentation(assembly, view, context) {
   if (view === null || typeof view !== 'object' || !isObject(assembly) || !Array.isArray(assembly.sections)) {
     return assembly;
   }
   let changed = false;
+  let admittedTools;
   const sections = [];
   for (const section of assembly.sections) {
     if (!isObject(section)) {
@@ -548,8 +560,13 @@ function filterMcpPresentation(assembly, view) {
     const name = typeof section.name === 'string' ? section.name : '';
     const isResource = name === RESOURCE_SECTION
       || (typeof section.text === 'string' && section.text.startsWith(RESOURCE_SECTION_HEADING));
+    const server = isResource ? null : MCP_SECTION.exec(name);
+    if (admittedTools === undefined && (isResource || server !== null)) {
+      // The step's tool set includes other DSH restrictions and conditional activation, including in PTC mode.
+      admittedTools = context?.toolSet?.view?.(context.scope) ?? null;
+    }
     if (isResource) {
-      const text = rebuildResourceSection(section.text, view);
+      const text = rebuildResourceSection(section.text, view, admittedTools);
       if (text === section.text) {
         sections.push(section);
         continue;
@@ -558,8 +575,7 @@ function filterMcpPresentation(assembly, view) {
       if (text !== null) sections.push({ ...section, text });
       continue;
     }
-    const server = MCP_SECTION.exec(name);
-    if (server !== null && !serverVisibleInView(view, server[1])) {
+    if (server !== null && !serverVisibleInView(view, server[1], admittedTools)) {
       changed = true;
       continue;
     }
@@ -586,19 +602,13 @@ function attachAgentPromptFilter(ctx, agent) {
     const view = readAgentState(agent, POLICY_VIEW);
     if (view === undefined) return result;
     try {
-      return filterMcpPresentation(result, view);
+      return filterMcpPresentation(result, view, context);
     } catch (error) {
       console.warn(`${TAG} prompt filter failed: ${error instanceof Error ? error.message : String(error)}`);
       return result;
     }
   };
-  let off;
-  try {
-    off = agentCtx.on('system-prompt/assemble', listener);
-  } catch (error) {
-    console.warn(`${TAG} prompt filter registration failed: ${error instanceof Error ? error.message : String(error)}`);
-    return null;
-  }
+  const off = agentCtx.on('system-prompt/assemble', listener);
   let dispose;
   try {
     dispose = ctx.effect(() => () => {
@@ -618,14 +628,37 @@ function attachAgentPromptFilter(ctx, agent) {
   return record;
 }
 
+function policyPathOf(ctx, agent) {
+  const profileDir = optionalService(ctx, 'pluginPackages')?.resolution?.profileDir;
+  return sessionPolicyPath(profileDir, agent.session);
+}
+
+function restoreAgentPolicy(ctx, agent, config) {
+  const filename = policyPathOf(ctx, agent);
+  const saved = readSessionPolicy(filename);
+  if (saved?.released === true) {
+    setAgentState(agent, LEGACY, true);
+    return null;
+  }
+  if (saved !== null && (!isObject(saved.config) || typeof saved.config.discovery !== 'boolean'
+    || !['open', 'closed'].includes(saved.config.unlisted) || !isObject(saved.config.sources) || !isObject(saved.config.roles))) {
+    throw new Error('Invalid saved session tool exposure policy');
+  }
+  const snapshot = { config: saved === null ? config : normalizeConfig(saved.config), filename };
+  if (saved === null) writeSessionPolicy(filename, { config: snapshot.config });
+  setAgentState(agent, POLICY_SNAPSHOT, snapshot);
+  return snapshot;
+}
+
 /** 显式 force 使用当前配置替换会话快照。角色和继承工具始终读取当前绑定。 */
 function applyAgentPolicy(ctx, agent, config, options = {}) {
   if (!agent || typeof agent !== 'object') return false;
   const force = options.force === true;
   if (!force && readAgentState(agent, LEGACY) === true) return false;
-  const existing = force ? undefined : readAgentState(agent, POLICY_SNAPSHOT);
-  const snapshot = existing ?? { config };
-  if (!force && existing === undefined) setAgentState(agent, POLICY_SNAPSHOT, snapshot);
+  let snapshot = readAgentState(agent, POLICY_SNAPSHOT);
+  if (force) snapshot = { config, filename: policyPathOf(ctx, agent) };
+  else if (snapshot?.filename === undefined) snapshot = restoreAgentPolicy(ctx, agent, snapshot?.config ?? config);
+  if (snapshot === null) return false;
   const tools = agent.ctx?.tools;
   if (typeof tools?.restrict !== 'function') {
     throw new Error('Agent tools service is unavailable');
@@ -637,7 +670,9 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   const scopeChain = tools.agentToolScopeChain?.(agent);
   const previous = readAgentState(agent, APPLIED);
   const sameRegistry = previous?.registry === registry;
-  if (!force && sameRegistry && previous.roleId === roleId && revision !== undefined && previous.revision === revision) {
+  const previousPrompt = readAgentState(agent, PROMPT_FILTER);
+  const promptReady = previousPrompt !== undefined || typeof agent.ctx?.on !== 'function';
+  if (!force && sameRegistry && promptReady && previous.roleId === roleId && revision !== undefined && previous.revision === revision) {
     const previousChain = previous.scopeChain;
     if (scopeChain && previousChain?.length === scopeChain.length && scopeChain.every((key, i) => key === previousChain[i])) return true;
   }
@@ -648,24 +683,31 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   const servers = discoverMcpServers(ctx, [catalog]);
   const index = buildToolIndex(snapshot.config, names, catalog, servers);
   const policy = resolveRolePolicy(snapshot.config, roleId, index);
-  // 提示词过滤器读取的当次视图：mode、工具可见集与服务器提示词可见性。
-  setAgentState(agent, POLICY_VIEW, {
-    mode: policy.mode,
-    visible: policy.visible,
-    hidden: policy.hidden,
-    serverPrompts: policy.serverPrompts,
-  });
-  attachAgentPromptFilter(ctx, agent);
   const deny = [...policy.hidden];
   // 自动发现覆盖所有继承工具。用 allow 让晚注册的工具在重算前保持隐藏。
   // 手工分组保留未匹配工具的宿主可见性，继续使用 deny。
   const allow = snapshot.config.discovery && policy.mode === 'allow' ? [...policy.visible] : undefined;
   const signature = `${roleId ?? ''}|${allow === undefined ? deny.join(',') : `allow:${allow.join(',')}`}`;
+  const replaceMask = !sameRegistry || previous.signature !== signature;
   let dispose = previous?.dispose ?? null;
-  if (!sameRegistry || previous.signature !== signature) {
+  if (replaceMask) {
     const filter = allow === undefined ? (deny.length ? { deny } : null) : { allow };
-    // 宿主取各层限制的交集，先安装新限制可以在失败时保留原有保护。
     dispose = filter ? attachRestriction(ctx, agent, tools, filter) : null;
+  }
+  let prompt;
+  try {
+    prompt = attachAgentPromptFilter(ctx, agent);
+    if (force) writeSessionPolicy(snapshot.filename, { config: snapshot.config });
+  } catch (error) {
+    try {
+      if (replaceMask) dispose?.();
+    } finally {
+      if (previousPrompt === undefined) prompt?.dispose();
+    }
+    throw error;
+  }
+  // Commit the policy together once the replacement mask, filter and persistent snapshot are ready.
+  if (replaceMask) {
     try {
       previous?.dispose?.();
     } catch {
@@ -673,6 +715,7 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
     }
   }
   setAgentState(agent, APPLIED, { signature, roleId, dispose, registry, revision, scopeChain });
+  setAgentState(agent, POLICY_VIEW, policy);
   if (force) {
     setAgentState(agent, POLICY_SNAPSHOT, snapshot);
     setAgentState(agent, LEGACY, false);
@@ -709,7 +752,18 @@ function liftAllRestrictions(ctx) {
   const agents = optionalService(ctx, 'agents');
   const list = agents && typeof agents.list === 'function' ? agents.list() : [];
   let lifted = 0;
+  const failures = [];
   for (const agent of Array.isArray(list) ? list : []) {
+    const snapshot = readAgentState(agent, POLICY_SNAPSHOT);
+    if (snapshot !== undefined) {
+      try {
+        const filename = snapshot.filename === undefined ? policyPathOf(ctx, agent) : snapshot.filename;
+        writeSessionPolicy(filename, { released: true });
+      } catch (error) {
+        failures.push(error);
+        continue;
+      }
+    }
     const applied = readAgentState(agent, APPLIED);
     if (applied && typeof applied.dispose === 'function') {
       try {
@@ -733,6 +787,9 @@ function liftAllRestrictions(ctx) {
     setAgentState(agent, POLICY_SNAPSHOT, undefined);
     setAgentState(agent, APPLIED, undefined);
     setAgentState(agent, POLICY_VIEW, undefined);
+  }
+  if (failures.length > 0) {
+    throw new AggregateError(failures, `已解除 ${lifted} 个会话的工具限制，${failures.length} 个会话的解除状态保存失败：${failures[0].message}`);
   }
   return lifted;
 }
@@ -1411,8 +1468,7 @@ export function apply(ctx, rawConfig) {
 
   // 工具服务在请求采集工具前同步调用。规则应用失败时由 DSH 终止这一轮请求。
   ctx.on('dsh-tool-exposure/before-tool-resolution', (agent) => {
-    const snapshot = readAgentState(agent, POLICY_SNAPSHOT);
-    if (snapshot) applyAgentPolicy(ctx, agent, snapshot.config);
+    applyAgentPolicy(ctx, agent, config);
   });
 
   ctx.on('agent/disposed', (payload) => {

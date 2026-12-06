@@ -8,7 +8,11 @@
  * Run: node test/host-policy.mjs
  */
 import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { __test as T } from '../index.js';
+import { removeTestHome } from './isolated-profile.mjs';
 
 let failures = 0;
 function check(name, fn) {
@@ -433,7 +437,7 @@ check('catalog refresh keeps the original rule for started agents across a confi
   eq(started.ctx.restrictions, [], 'manual reset survives catalog changes');
 });
 
-check('applyAgentPolicy: a failed replacement preserves the previous mask', () => {
+check('applyAgentPolicy: a failed replacement preserves the previous mask and prompt view', () => {
   const agent = makeAgent('standard');
   const ctx = makePluginCtx([agent]);
   const originalRestrict = agent.ctx.tools.restrict;
@@ -444,6 +448,7 @@ check('applyAgentPolicy: a failed replacement preserves the previous mask', () =
   eq(T.applyAgentPolicy(ctx, agent, APPLY_CONFIG), true, 'initial apply');
   eq(agent.ctx.restrictions.length, 1, 'initial restriction');
   eq(agent.ctx.restrictions[0].deny, ['hdc_shell'], 'initial deny');
+  const previousView = T.readAgentState(agent, T.POLICY_VIEW);
   const changed = T.normalizeConfig({
     sources: { fofa: { match: ['fofa_*'] }, device: { match: ['hdc_*'] } },
     roles: { standard: { mode: 'open', groups: { device: 'off' }, tools: { fofa_search: 'off' } } },
@@ -452,6 +457,51 @@ check('applyAgentPolicy: a failed replacement preserves the previous mask', () =
   eq(agent.ctx.restrictions.length, 1, 'previous restriction retained');
   eq(agent.ctx.restrictions[0].deny, ['hdc_shell'], 'retained deny');
   eq(T.readAgentState(agent, T.APPLIED).signature, 'standard|hdc_shell', 'signature retained');
+  assert.equal(T.readAgentState(agent, T.POLICY_VIEW), previousView, 'prompt view retained');
+});
+
+check('saved session policy survives failed replacement and remembers an explicit reset', () => {
+  const prefix = 'dsh-tool-exposure-state-';
+  const profile = mkdtempSync(join(tmpdir(), prefix));
+  try {
+    const session = { id: 'persistent-session', header: { createdAt: 42 } };
+    const older = Object.assign(makeAgent('standard'), { session });
+    const activeConfig = T.normalizeConfig({ unlisted: 'closed' });
+    const withProfile = (agent, dir = profile) => {
+      const context = makePluginCtx([agent]);
+      return {
+        ...context,
+        get: (name) => name === 'pluginPackages' ? { resolution: { profileDir: dir } } : context.get(name),
+      };
+    };
+    T.applyAgentPolicy(withProfile(older), older, APPLY_CONFIG);
+
+    const blockedProfile = join(profile, 'fixture-file');
+    writeFileSync(blockedProfile, 'this path cannot hold a profile directory');
+    const previousView = T.readAgentState(older, T.POLICY_VIEW);
+    assert.throws(() => T.applyAgentPolicy(withProfile(older, blockedProfile), older, activeConfig, { force: true }), /Unable to save/);
+    eq(older.ctx.restrictions, [{ deny: ['hdc_shell'] }], 'new mask rolled back after storage failed');
+    assert.equal(T.readAgentState(older, T.POLICY_VIEW), previousView);
+
+    const restored = Object.assign(makeAgent('standard'), { session });
+    T.applyAgentPolicy(withProfile(restored), restored, activeConfig);
+    eq(restored.ctx.restrictions, [{ deny: ['hdc_shell'] }], 'restores the original policy');
+    eq(T.liftAllRestrictions(withProfile(restored)), 1, 'reset applies to the restored session');
+
+    const reset = Object.assign(makeAgent('standard'), { session });
+    eq(T.applyAgentPolicy(withProfile(reset), reset, activeConfig), false, 'reset survives reopening');
+    eq(reset.ctx.restrictions, [], 'the reset session stays unrestricted');
+    T.applyAgentPolicy(withProfile(reset), reset, activeConfig, { force: true });
+    const reapplied = Object.assign(makeAgent('standard'), { session });
+    T.applyAgentPolicy(withProfile(reapplied), reapplied, APPLY_CONFIG);
+    eq(reapplied.ctx.restrictions, [{ allow: [] }], 'explicit replacement is restored on the next launch');
+
+    const newSession = Object.assign(makeAgent('standard'), { session: { ...session, header: { createdAt: 43 } } });
+    T.applyAgentPolicy(withProfile(newSession), newSession, APPLY_CONFIG);
+    eq(newSession.ctx.restrictions, [{ deny: ['hdc_shell'] }], 'a reused ID has a distinct creation identity');
+  } finally {
+    removeTestHome(profile, prefix);
+  }
 });
 
 /* --------------------- new regression checks (audit) ------------------- */

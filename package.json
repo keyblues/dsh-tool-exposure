@@ -47,6 +47,7 @@
     "index.js",
     "registry.js",
     "providers.js",
+    "session-policy.js",
     "client.js",
     "cordis.patch.yml",
     "locale",
