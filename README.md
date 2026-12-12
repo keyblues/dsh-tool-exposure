@@ -8,7 +8,7 @@
 
 ## 安装
 
-适用于使用官方 `dsh-base` 的 DSH，支持版本 `>=0.2.2-alpha.3 <0.3.0-0`。使用 Node.js 运行 DSH 时，需要 Node.js 24.9 或更高版本。
+适用于使用官方 `dsh-base` 的 DSH。插件 1.2.0 起支持 DSH 0.3.0-rc.1 及后续 0.3.x 版本，继续兼容 0.2.2-alpha.3 起的 0.2.x 版本。使用 Node.js 运行 DSH 时，需要 Node.js 24.9 或更高版本。
 
 ### 在 DSH 界面从 npm 安装（推荐）
 

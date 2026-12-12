@@ -6,11 +6,13 @@
  * mock model endpoint that records the exact request DSH sends.
  *
  * Headless sessions compose no agent preset (the runner creates a bare agent),
- * so the two runs cover the unbound-role paths:
+ * so the runs cover the unbound-role paths:
  *   - control run: the default open fallback reproduces the upstream pollution
  *     (server listing plus per-server instructions in the system prompt);
  *   - closed run: `unlisted: closed` hides every managed tool and every MCP
  *     prompt section, and the actual model request carries none of them.
+ *   - resumed run: a new DSH process with the open default adopts that same
+ *     closed session and keeps its original tools and prompt policy.
  *
  * Role-bound group policies over the real SystemPrompt assembly are covered by
  * test/registry-integration.mjs instead.
@@ -266,7 +268,7 @@ if (process.env.DSH_PROMPT_LIVE_TRACE) {
 async function runHeadless(label, extraArgs) {
   const before = requests.length;
   const child = spawn(process.execPath, [
-    cliBin, '--profile', 'prompt-live', ...extraArgs, taskPrompt,
+    cliBin, '--profile', 'prompt-live', ...extraArgs, '--json', taskPrompt,
   ], {
     cwd: workDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
     env: {
@@ -296,7 +298,10 @@ async function runHeadless(label, extraArgs) {
   const failure = `${label}: headless exit ${child.exitCode}\n${stdout.slice(0, 2000)}\n${stderr.slice(0, 4000)}`;
   assert.equal(child.exitCode, 0, failure);
   assert.ok(captured.length > 0, `${label}: no model request reached the mock endpoint\n${failure}`);
-  return captured[0].body;
+  const events = stdout.trim().split(/\r?\n/).map((line) => JSON.parse(line));
+  const sessionId = events.find((event) => typeof event.sessionId === 'string')?.sessionId;
+  assert.ok(sessionId, `${label}: missing session ID in headless output`);
+  return { request: captured[0].body, sessionId };
 }
 
 /* ------------------------------ assertions ----------------------------- */
@@ -307,9 +312,9 @@ function toolNamesOf(request) {
 }
 
 function systemPromptOf(request) {
-  const system = request.messages.find((message) => message.role === 'system');
-  assert.ok(typeof system?.content === 'string' && system.content !== '', 'the request carries a system prompt');
-  return system.content;
+  const sections = request.messages.filter((message) => message.role === 'system').map((message) => message.content);
+  assert.ok(sections.length > 0 && sections.every((text) => typeof text === 'string' && text !== ''), 'the request carries a system prompt');
+  return sections.join('\n\n');
 }
 
 function assertUpstreamPolicy(request) {
@@ -338,10 +343,10 @@ function assertClosedPolicy(request) {
 try {
   const upstream = await runHeadless('open fallback', []);
   try {
-    assertUpstreamPolicy(upstream);
+    assertUpstreamPolicy(upstream.request);
   } catch (error) {
     try {
-      writeFileSync(join(tmpdir(), 'dsh-prompt-live-upstream.json'), JSON.stringify(upstream, null, 2));
+      writeFileSync(join(tmpdir(), 'dsh-prompt-live-upstream.json'), JSON.stringify(upstream.request, null, 2));
     } catch { /* diagnostics only */ }
     throw error;
   }
@@ -349,14 +354,20 @@ try {
 
   const closed = await runHeadless('closed fallback', ['--patch', closeAllOverlay]);
   try {
-    assertClosedPolicy(closed);
+    assertClosedPolicy(closed.request);
   } catch (error) {
     try {
-      writeFileSync(join(tmpdir(), 'dsh-prompt-live-closed.json'), JSON.stringify(closed, null, 2));
+      writeFileSync(join(tmpdir(), 'dsh-prompt-live-closed.json'), JSON.stringify(closed.request, null, 2));
     } catch { /* diagnostics only */ }
     throw error;
   }
   console.log('PASS prompt live: the closed fallback removes every MCP prompt section');
+
+  assert.notEqual(closed.sessionId, upstream.sessionId, 'new sessions receive distinct snapshots');
+  const resumed = await runHeadless('resume with default open configuration', ['--session-id', closed.sessionId]);
+  assert.equal(resumed.sessionId, closed.sessionId, 'the new process resumes the same session');
+  assertClosedPolicy(resumed.request);
+  console.log('PASS prompt live: reopening the same session preserves its tools and MCP prompt policy');
 } finally {
   await new Promise((closed) => mock.close(closed));
   // Windows can hold child-process handles for a while after exit.

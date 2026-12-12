@@ -182,7 +182,7 @@ check('manifest: cordis.patch.yml row matches the package', () => {
   ok(patchText.includes('discovery: true'), 'automatic provider discovery');
   ok(patchText.includes('sources: {}'), 'no preset tools or custom groups');
   eq(pkg.exports['./registry'], './registry.js', 'tracking provider export');
-  for (const file of ['index.js', 'registry.js', 'providers.js', 'client.js', 'cordis.patch.yml']) {
+  for (const file of ['index.js', 'registry.js', 'providers.js', 'session-policy.js', 'client.js', 'cordis.patch.yml']) {
     ok(pkg.files.includes(file), `runtime file is packaged: ${file}`);
   }
 });
