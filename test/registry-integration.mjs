@@ -290,15 +290,16 @@ try {
   assert.ok(!tools.toolCatalog().some((tool) => tool.name === 'observed_tool'));
   console.log('PASS registry: preserves official registration and removal notifications');
 
-  /* MCP 提示词过滤：真实 dsh-system-prompt 组装链上的作用域 waterfall。 */
-  let SystemPromptModule = null;
+  /* MCP 提示词过滤：真实组装链、资源目录和当轮工具准入。 */
+  let promptModules = null;
   try {
-    SystemPromptModule = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-system-prompt')).href);
+    promptModules = await Promise.all(['@deepseek-ai/dsh-system-prompt', '@deepseek-ai/dsh-mcp-resources']
+      .map((name) => import(pathToFileURL(installed.resolve(name)).href)));
   } catch (error) {
-    console.log('SKIP mcp prompt integration:', error.code === 'MODULE_NOT_FOUND' ? 'dsh-system-prompt unavailable' : error.message);
+    console.log('SKIP mcp prompt integration:', error.code === 'MODULE_NOT_FOUND' ? 'DSH prompt or MCP resources runtime unavailable' : error.message);
   }
-  if (SystemPromptModule) {
-    const { default: SystemPrompt, renderPrompt } = SystemPromptModule;
+  if (promptModules) {
+    const [{ default: SystemPrompt, renderPrompt }, { default: McpResources }] = promptModules;
     const promptRoot = new Context();
     const promptFiber = promptRoot.plugin(SystemPrompt, {});
     for (let attempt = 0; attempt < 30 && !promptRoot.get('systemPrompt'); attempt += 1) await new Promise(setImmediate);
@@ -313,20 +314,21 @@ try {
     const idaTool = 'mcp__ida__lookup';
     const sharedResourceTools = ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'];
     register(promptRoot, '@deepseek-ai/dsh-mcp-client', idaTool, { serverName: 'ida' });
-    for (const name of sharedResourceTools) register(promptRoot, '@deepseek-ai/dsh-mcp-resources', name);
+    const resourceFiber = promptRoot.plugin(McpResources);
+    await resourceFiber.inertia;
+    const registerResource = (context, server, label) => context.get('mcpResources').register(server, {
+      request: () => ({ resources: [{ uri: `fixture://${server}`, name: label }] }),
+    });
+    const disposeResources = [
+      registerResource(promptRoot, 'ida', 'Global notes'),
+      registerResource(promptRoot, 'yakit', 'Reference notes'),
+    ];
     const promptOrder = promptService.getSectionOrder('MCP_SERVERS');
     const servers = ['ida', 'yakit'];
-    const serverSection = (server, text) => promptService.section({
+    const serverSection = (server, text, service = promptService) => service.section({
       name: `mcp:${server}`, order: promptOrder, interpolate: false, text: () => `### MCP server: ${server}\n\n${text}`,
     });
-    // 与 dsh-mcp-resources / dsh-mcp-client 相同的注册方式：全局作用域 section。
     const disposeSections = [
-      promptService.section({
-        name: 'mcp-resource-servers', order: promptOrder, interpolate: false,
-        text: () => '## MCP resource servers\n\n'
-          + 'Use list_mcp_resources, list_mcp_resource_templates, or read_mcp_resource with one of these names '
-          + `as the server argument: ${JSON.stringify(servers)}.`,
-      }),
       serverSection('ida', 'Fixture with tools.'),
       serverSection('yakit', 'Fixture with resources only.'),
     ];
@@ -342,13 +344,16 @@ try {
       promptRoot.provide('configEditor', { entries: () => [] }),
       promptRoot.provide('agents', { list: () => [mcpAgent] }),
     ];
-    async function assembleStep() {
-      const toolSet = await promptTools.resolve({ agent: mcpAgent, signal: new AbortController().signal });
+    async function assembleStep(agent = mcpAgent) {
+      const toolSet = await promptTools.resolve({ agent, signal: new AbortController().signal });
       try {
-        return await promptService.assemble({ scope: mcpScopeKey, toolSet });
+        return await promptService.assemble({ scope: agent, toolSet });
       } finally {
         toolSet.dispose();
       }
+    }
+    function listResources(agent, server) {
+      return promptTools.get('list_mcp_resources', agent).execute({ server }, { agent, signal: new AbortController().signal });
     }
     let promptPolicyFiber;
     try {
@@ -367,20 +372,76 @@ try {
       assert.ok(partial.includes('### MCP server: ida'), 'ida description kept');
       assert.ok(partial.includes('"ida"'), 'ida listed');
       assert.ok(!partial.includes('yakit'), 'yakit fully hidden');
-      // A separate DSH restriction removes a whole MCP group's tools and one shared resource tool.
+      // A separate DSH restriction can remove a server's tools while its resources are still available.
       Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({}), { force: true });
-      const removeExtraMask = mcpAgent.ctx.tools.restrict({ deny: [idaTool, 'list_mcp_resources'] });
+      const removeExtraMask = mcpAgent.ctx.tools.restrict({ deny: [idaTool] });
+      let removeResourceMask;
       try {
+        const result = await listResources(mcpAgent, 'ida');
+        assert.equal(result.resources[0].name, 'Global notes', 'the masked server still serves resources');
+        const resourceText = renderPrompt(await assembleStep());
+        assert.ok(!resourceText.includes('### MCP server: ida'), 'global instructions follow the actual step admission');
+        assert.ok(resourceText.includes('["ida","yakit"]'), 'both available resource targets stay listed');
+
+        removeResourceMask = mcpAgent.ctx.tools.restrict({ deny: ['list_mcp_resources'] });
         const step = await assembleStep();
         assert.deepEqual(step.tools.map((tool) => tool.name).sort(), sharedResourceTools.slice(1).sort());
         const text = renderPrompt(step);
-        assert.ok(!text.includes('ida'), 'instructions and listing follow the actual step admission');
         assert.ok(!text.includes('list_mcp_resources'), 'the list does not recommend a masked resource tool');
-        assert.ok(text.includes('["yakit"]') && text.includes('read_mcp_resource'), 'resource-only server stays listed');
+        assert.ok(text.includes('["ida","yakit"]') && text.includes('read_mcp_resource'), 'the remaining resource tools still list both targets');
       } finally {
+        removeResourceMask?.();
         removeExtraMask();
       }
-      console.log('PASS registry: MCP prompt respects the step tool set after other restrictions');
+      console.log('PASS registry: MCP prompts respect step tool admission and preserve available resource targets');
+
+      const presetScopeKey = {};
+      const presetScope = createScope(promptOwner, presetScopeKey);
+      const scopedAgent = {};
+      const inheritedScope = createScope(promptOwner, scopedAgent, { parent: presetScopeKey });
+      scopedAgent.ctx = inheritedScope.ctx;
+      try {
+        const presetTool = 'mcp__ida__preset_lookup';
+        const { dispose } = register(presetScope.ctx, '@deepseek-ai/dsh-mcp-client', presetTool, { serverName: 'ida' });
+        const presetNote = 'Preset documentation for the scoped server.';
+        const scopedPrompt = presetScope.ctx.get('systemPrompt');
+        const disposePresetNote = serverSection('ida', presetNote, scopedPrompt);
+        registerResource(presetScope.ctx, 'ida', 'Preset notes');
+        let updateDuringAssembly = false;
+        const updatedNote = 'Scoped documentation registered during the previous assembly.';
+        scopedAgent.ctx.on('system-prompt/assemble', (assembly, _context, next) => {
+          if (updateDuringAssembly) {
+            updateDuringAssembly = false;
+            assert.ok(assembly.sections.some((section) => section.name === 'mcp:ida' && section.text.includes('Fixture with tools.')));
+            serverSection('ida', updatedNote, scopedPrompt);
+          }
+          return next();
+        });
+        Host.applyAgentPolicy(promptRoot, scopedAgent, Host.normalizeConfig({}));
+        scopedAgent.ctx.tools.restrict({ deny: [idaTool] });
+
+        const scopedStep = await assembleStep(scopedAgent);
+        assert.ok(scopedStep.tools.some((tool) => tool.name === presetTool), 'the preset tool is admitted');
+        assert.ok(renderPrompt(scopedStep).includes(presetNote), 'the global tool does not control a shadowing preset section');
+        const resources = await listResources(scopedAgent, 'ida');
+        assert.equal(resources.resources[0].name, 'Preset notes', 'the resource target is resolved by the preset scope');
+
+        await dispose();
+        const zeroToolStep = await assembleStep(scopedAgent);
+        assert.ok(!zeroToolStep.tools.some((tool) => tool.name.startsWith('mcp__ida__')), 'the preset server has no tool');
+        assert.ok(renderPrompt(zeroToolStep).includes(presetNote), 'a scoped resource-only section also survives');
+
+        await disposePresetNote();
+        updateDuringAssembly = true;
+        const inFlight = renderPrompt(await assembleStep(scopedAgent));
+        assert.ok(!inFlight.includes('### MCP server: ida'), 'a later registration cannot change the origin of the current assembly');
+        assert.ok(renderPrompt(await assembleStep(scopedAgent)).includes(updatedNote), 'the next assembly uses the replacement registration');
+        console.log('PASS registry: MCP prompt origin is stable for a single assembly');
+      } finally {
+        await inheritedScope.dispose();
+        await presetScope.dispose();
+      }
+      console.log('PASS registry: global tool admission preserves preset MCP prompt overrides');
 
       // 未接管的作用域保持宿主默认行为。
       const untouched = renderPrompt(await promptService.assemble({}));
@@ -400,6 +461,7 @@ try {
       Host.applyAgentPolicy(policyContext, mcpAgent, Host.normalizeConfig(rule), { force: true });
       const revision = promptTools.catalogRevision;
       servers.push('late-library');
+      disposeResources.push(registerResource(promptRoot, 'late-library', 'Late library notes'));
       disposeSections.push(serverSection('late-library', 'Only instructions and resources.'));
       assert.ok(!renderPrompt(await assembleStep()).includes('late-library'), 'existing session hides the newly connected server');
       assert.equal(promptTools.catalogRevision, revision, 'an instructions-only server does not register tools');
@@ -413,8 +475,10 @@ try {
       await promptPolicyFiber?.dispose();
       for (const dispose of disposeProvides.reverse()) dispose();
       for (const offSection of disposeSections.reverse()) offSection();
+      for (const dispose of disposeResources.reverse()) await dispose();
       await mcpScope.dispose();
       await promptOwnerFiber.dispose();
+      await resourceFiber.dispose();
       await promptRegistry.dispose();
       await promptFiber.dispose();
       await promptRoot.fiber.dispose();

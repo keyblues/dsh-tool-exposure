@@ -2,18 +2,55 @@ import { ToolsService } from '@deepseek-ai/dsh-tools';
 import { createScope, scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope';
 import { providerFromContext } from './providers.js';
 
-/** Official ToolsService with registration-owned provider metadata and preset catalog reads. */
-export default class ToolExposureRegistry extends ToolsService {
-  registrations = new Map();
-  catalogRevision = 0;
-  presetCatalogs = new Map();
+// DSH 0.2 resolves a ToolSet. DSH 0.3 captures a ToolStep from the selected
+// root's getAll(agent). Keep each host's native API and root selection intact.
+const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class extends ToolsService {
+  getAll(scope) {
+    if (scope?.ctx && scopeOf(scope.ctx) === scope) {
+      this.ctx.emit('dsh-tool-exposure/before-tool-resolution', scope);
+    }
+    return super.getAll(scope);
+  }
 
-  /** Reconcile the policy before the host admits tools for the model step. */
+  // AgentToolRegistry exposes its complete catalog without a viewer. The root
+  // still decides which of those tools are available to a particular agent.
+  include(source) {
+    const ctx = this.ctx;
+    const scope = scopeOf(ctx);
+    const provider = providerFromContext(ctx, scope);
+    return ctx.effect(() => {
+      const remove = super.include(source);
+      let sources = this.exposureIncludes.get(scope);
+      if (!sources) this.exposureIncludes.set(scope, (sources = new Set()));
+      const entry = { source, provider };
+      sources.add(entry);
+      this.catalogRevision += 1;
+      this.presetCatalogs.clear();
+      return () => {
+        if (sources.delete(entry)) {
+          if (!sources.size) this.exposureIncludes.delete(scope);
+          this.catalogRevision += 1;
+          this.presetCatalogs.clear();
+        }
+        return remove();
+      };
+    }, 'tool-exposure: included registry');
+  }
+} : class extends ToolsService {
   async resolve(context) {
     context.signal.throwIfAborted();
     this.ctx.emit('dsh-tool-exposure/before-tool-resolution', context.agent);
     return super.resolve(context);
   }
+};
+
+/** Official ToolsService with registration-owned provider metadata and preset catalog reads. */
+export default class ToolExposureRegistry extends StepTools {
+  // DSH 0.3 owns "registrations" and passes it to native and PTC roots.
+  exposureRecords = new Map();
+  exposureIncludes = new Map();
+  catalogRevision = 0;
+  presetCatalogs = new Map();
 
   /** Preserve official registration behavior and release its metadata with the same disposer. */
   register(definition, options = {}) {
@@ -22,8 +59,8 @@ export default class ToolExposureRegistry extends ToolsService {
     const provider = providerFromContext(ctx, scope, definition.name);
     return ctx.effect(() => {
       const unregister = super.register(definition, options);
-      let records = this.registrations.get(scope);
-      if (records === undefined) this.registrations.set(scope, (records = new Map()));
+      let records = this.exposureRecords.get(scope);
+      if (records === undefined) this.exposureRecords.set(scope, (records = new Map()));
       const record = { definition, provider };
       records.set(definition.name, record);
       this.catalogRevision += 1;
@@ -31,7 +68,7 @@ export default class ToolExposureRegistry extends ToolsService {
       return () => {
         if (records.get(definition.name) === record) {
           records.delete(definition.name);
-          if (records.size === 0) this.registrations.delete(scope);
+          if (records.size === 0) this.exposureRecords.delete(scope);
           this.catalogRevision += 1;
           this.presetCatalogs.clear();
         }
@@ -42,11 +79,12 @@ export default class ToolExposureRegistry extends ToolsService {
 
   /** Read inherited registrations before restrictions; an agent's own tools stay exempt. */
   toolCatalog(scope) {
-    const records = new Map(this.registrations.get(undefined));
-    if (scope !== undefined) {
-      for (const ancestor of scopeChainOf(scope).slice(1).reverse()) {
-        for (const [name, record] of this.registrations.get(ancestor) || []) records.set(name, record);
+    const records = new Map();
+    for (const layer of [undefined, ...scopeChainOf(scope).slice(1).reverse()]) {
+      for (const { source, provider } of this.exposureIncludes.get(layer) || []) {
+        for (const definition of source.getAll()) records.set(definition.name, { definition, provider });
       }
+      for (const [name, record] of this.exposureRecords.get(layer) || []) records.set(name, record);
     }
     return [...records].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([name, record]) => ({
       name,

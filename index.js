@@ -60,7 +60,7 @@ const RESOURCE_SECTION = 'mcp-resource-servers';
 /** 名单 section 的正文标题；上游改名时作为文本兜底识别。 */
 const RESOURCE_SECTION_HEADING = '## MCP resource servers';
 /** dsh-mcp-client 按服务器注册的 instructions section：mcp:<server>。 */
-const MCP_SECTION = /^mcp:([A-Za-z0-9_-]{1,32})$/;
+const MCP_SECTION = /^mcp:([A-Za-z0-9_-]{1,32})(?::tools)?$/;
 /** 名单 section 中点名的三个共享资源工具（官方包注册，工具级可隐藏）。 */
 const RESOURCE_TOOLS = ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'];
 
@@ -254,7 +254,7 @@ const RESERVED_TOOL_NAMES = new Set(['run_code']);
 function globalToolNames(tools) {
   let schemas;
   try {
-    schemas = typeof tools.schemas === 'function' ? tools.schemas() : [];
+    schemas = typeof tools.schemas === 'function' ? tools.schemas() : tools.registrations?.getAll?.() ?? [];
   } catch (error) {
     // 读取失败 ≠ 没有工具：返回 null 让调用方 fail-closed（保留旧掩码、不落 APPLIED）。
     console.warn(`${TAG} tools.schemas() failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -510,11 +510,36 @@ function toolVisibleInView(view, name) {
 }
 
 /** 策略视图里单个服务器的提示词可见性（未成组的服务器按 mode 回退）。 */
-function serverVisibleInView(view, server, admittedTools) {
+function serverVisibleInView(view, server) {
   if (typeof server !== 'string') return false;
-  if (!(view.serverPrompts.get(server) ?? (view.mode !== 'allow'))) return false;
+  return view.serverPrompts.get(server) ?? (view.mode !== 'allow');
+}
+
+function serverHasAdmittedTools(view, server, admittedTools) {
   const candidates = view.serverTools?.get(server);
   return !admittedTools || candidates === undefined || candidates.some((name) => admittedTools.has(name));
+}
+
+const promptOrigins = new WeakMap();
+
+function globalMcpPromptNames(context, systemPrompt) {
+  if (!context?.toolSet && !context?.toolStep) return undefined;
+  try {
+    const layers = systemPrompt?.layers;
+    const globalSections = layers?.global?.sections;
+    if (typeof layers?.chainLayers !== 'function' || typeof globalSections?.keys !== 'function') return undefined;
+    const scopedLayers = layers.chainLayers(context.scope);
+    if (!Array.isArray(scopedLayers) || scopedLayers.some((layer) => typeof layer.sections?.get !== 'function')) return undefined;
+    const names = new Set();
+    for (const name of globalSections.keys()) {
+      if (typeof name !== 'string' || !MCP_SECTION.test(name)) continue;
+      if (scopedLayers.every((layer) => layer.sections.get(name) === undefined)) names.add(name);
+    }
+    return names;
+  } catch {
+    // Hosts without this source information can still apply the saved policy.
+    return undefined;
+  }
 }
 
 /**
@@ -535,17 +560,32 @@ function rebuildResourceSection(text, view, admittedTools) {
     return text;
   }
   if (!Array.isArray(names)) return text;
-  const filtered = names.filter((name) => serverVisibleInView(view, name, admittedTools)).sort();
+  // These are resource targets. The server's own tools can be unavailable while resources remain accessible.
+  const filtered = names.filter((name) => serverVisibleInView(view, name)).sort();
   if (filtered.length === 0) return null;
   if (filtered.length === names.length && visibleTools.length === RESOURCE_TOOLS.length) return text;
   return resourceSectionText(visibleTools, filtered);
+}
+
+function admittedToolNames(context) {
+  const step = context?.toolStep;
+  if (!step) return context?.toolSet?.view?.(context?.scope) ?? null;
+  const names = new Set(step.declarations.map((tool) => tool.name));
+  // PTC declares run_code at the root. Its callable tools are step bindings.
+  if (names.has('run_code')) {
+    const tools = step.agent.ctx.tools;
+    const root = tools.selectBaseRoot?.(step.agent);
+    const bindings = root?.bindings?.(step.agent, step) ?? tools.registrations.getAll(step.agent);
+    for (const tool of bindings) names.add(tool.name);
+  }
+  return names;
 }
 
 /**
  * 裁剪一次组装结果中的 MCP section。只读不改输入对象；没有变化时原样返回。
  * 过滤失败按宿主原样放行（fail-open），不让提示词裁剪拖垮请求。
  */
-function filterMcpPresentation(assembly, view, context) {
+function filterMcpPresentation(assembly, view, context, globalPromptNames) {
   if (view === null || typeof view !== 'object' || !isObject(assembly) || !Array.isArray(assembly.sections)) {
     return assembly;
   }
@@ -563,7 +603,7 @@ function filterMcpPresentation(assembly, view, context) {
     const server = isResource ? null : MCP_SECTION.exec(name);
     if (admittedTools === undefined && (isResource || server !== null)) {
       // The step's tool set includes other DSH restrictions and conditional activation, including in PTC mode.
-      admittedTools = context?.toolSet?.view?.(context.scope) ?? null;
+      admittedTools = admittedToolNames(context);
     }
     if (isResource) {
       const text = rebuildResourceSection(section.text, view, admittedTools);
@@ -575,7 +615,8 @@ function filterMcpPresentation(assembly, view, context) {
       if (text !== null) sections.push({ ...section, text });
       continue;
     }
-    if (server !== null && !serverVisibleInView(view, server[1], admittedTools)) {
+    if (server !== null && (!serverVisibleInView(view, server[1])
+      || (globalPromptNames?.has(name) && !serverHasAdmittedTools(view, server[1], admittedTools)))) {
       changed = true;
       continue;
     }
@@ -598,17 +639,18 @@ function attachAgentPromptFilter(ctx, agent) {
   const agentCtx = agent.ctx;
   if (typeof agentCtx?.on !== 'function') return null;
   const listener = async (assembly, context, next) => {
+    const globalPromptNames = promptOrigins.get(context) ?? globalMcpPromptNames(context, optionalService(ctx, 'systemPrompt'));
     const result = await next();
     const view = readAgentState(agent, POLICY_VIEW);
     if (view === undefined) return result;
     try {
-      return filterMcpPresentation(result, view, context);
+      return filterMcpPresentation(result, view, context, globalPromptNames);
     } catch (error) {
       console.warn(`${TAG} prompt filter failed: ${error instanceof Error ? error.message : String(error)}`);
       return result;
     }
   };
-  const off = agentCtx.on('system-prompt/assemble', listener);
+  const off = agentCtx.on('system-prompt/assemble', listener, { prepend: true });
   let dispose;
   try {
     dispose = ctx.effect(() => () => {
@@ -633,10 +675,18 @@ function policyPathOf(ctx, agent) {
   return sessionPolicyPath(profileDir, agent.session);
 }
 
-function restoreAgentPolicy(ctx, agent, config) {
+function restoreAgentPolicy(ctx, agent, pending) {
+  // Retain the original policy intent if local storage fails and the plugin reloads before a retry.
+  setAgentState(agent, POLICY_SNAPSHOT, pending);
   const filename = policyPathOf(ctx, agent);
+  // A live session can precede profile resolution. Keep it pending until we
+  // can distinguish a missing file from a missing profile.
+  if (filename === null && pending.existingOnly && agent.session?.id && Number.isSafeInteger(agent.session.header?.createdAt)) {
+    return null;
+  }
   const saved = readSessionPolicy(filename);
-  if (saved?.released === true) {
+  if (saved?.released === true || (saved === null && pending.existingOnly === true)) {
+    setAgentState(agent, POLICY_SNAPSHOT, undefined);
     setAgentState(agent, LEGACY, true);
     return null;
   }
@@ -644,7 +694,7 @@ function restoreAgentPolicy(ctx, agent, config) {
     || !['open', 'closed'].includes(saved.config.unlisted) || !isObject(saved.config.sources) || !isObject(saved.config.roles))) {
     throw new Error('Invalid saved session tool exposure policy');
   }
-  const snapshot = { config: saved === null ? config : normalizeConfig(saved.config), filename };
+  const snapshot = { config: saved === null ? pending.config : normalizeConfig(saved.config), filename };
   if (saved === null) writeSessionPolicy(filename, { config: snapshot.config });
   setAgentState(agent, POLICY_SNAPSHOT, snapshot);
   return snapshot;
@@ -657,7 +707,7 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   if (!force && readAgentState(agent, LEGACY) === true) return false;
   let snapshot = readAgentState(agent, POLICY_SNAPSHOT);
   if (force) snapshot = { config, filename: policyPathOf(ctx, agent) };
-  else if (snapshot?.filename === undefined) snapshot = restoreAgentPolicy(ctx, agent, snapshot?.config ?? config);
+  else if (snapshot?.filename === undefined) snapshot = restoreAgentPolicy(ctx, agent, snapshot ?? { config });
   if (snapshot === null) return false;
   const tools = agent.ctx?.tools;
   if (typeof tools?.restrict !== 'function') {
@@ -665,8 +715,9 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   }
 
   const roleId = roleOfAgent(ctx, agent);
-  const registry = tools.registrations ?? tools;
-  const revision = tools.catalogRevision;
+  const registry = tools.exposureRecords ?? tools.registrations ?? tools;
+  // Included registries can change their entries without calling tools.register().
+  const revision = tools.exposureIncludes?.size ? undefined : tools.catalogRevision;
   const scopeChain = tools.agentToolScopeChain?.(agent);
   const previous = readAgentState(agent, APPLIED);
   const sameRegistry = previous?.registry === registry;
@@ -723,12 +774,14 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   return true;
 }
 
-/** 插件加载时将没有策略快照的现有会话保留为 legacy。 */
-function markLiveAgentsLegacy(ctx) {
+/** 插件加载时，已有会话只恢复自己原有的持久化策略。 */
+function prepareLiveAgentPolicies(ctx, config) {
   const agents = optionalService(ctx, 'agents');
   const list = agents && typeof agents.list === 'function' ? agents.list() : [];
   for (const agent of Array.isArray(list) ? list : []) {
-    if (readAgentState(agent, POLICY_SNAPSHOT) === undefined) setAgentState(agent, LEGACY, true);
+    if (readAgentState(agent, POLICY_SNAPSHOT) === undefined && readAgentState(agent, LEGACY) !== true) {
+      setAgentState(agent, POLICY_SNAPSHOT, { config, existingOnly: true });
+    }
   }
 }
 
@@ -1287,7 +1340,7 @@ function readJsonBody(req) {
 }
 
 function createRouteHandler(ctx, config) {
-  return async function handle(req, res) {
+  return async function handle(req, res, admittedPeer) {
     // Node 会把重复的请求头合并成 "1, 1"，按逗号列表判断，避免误拒。
     const guard = req.headers[GUARD_HEADER];
     const guarded = typeof guard === 'string' && guard.split(',').some((part) => part.trim() === '1');
@@ -1301,15 +1354,20 @@ function createRouteHandler(ctx, config) {
         sendJson(res, 503, { ok: false, error: 'DSH authentication is unavailable' });
         return;
       }
-      const admission = connection.admit(req);
+      // DSH 0.3 authenticates required routes before dispatch. Earlier hosts
+      // delegate that check to the handler.
+      const admission = admittedPeer === undefined ? connection.admit(req) : { peer: admittedPeer };
       if ('rejection' in admission) {
         const status = admission.rejection;
         sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' });
         return;
       }
       const peer = admission.peer;
-      // 修改可见性规则是用户操作。API Peer 即使是 owner 也只能读取诊断。
-      if (peer.principal.kind !== 'owner' || (req.method === 'POST' && peer.id !== connection.browserPeer?.id)) {
+      // 0.3 binds each browser login to its own Peer in DeviceHub. API Peers
+      // have no login binding, even when their principal is the owner.
+      if (peer?.principal?.kind !== 'owner' || (req.method === 'POST'
+        && peer.id !== connection.browserPeer?.id
+        && !(admittedPeer && optionalService(ctx, 'deviceHub')?.lookup?.(peer)))) {
         sendJson(res, 403, { ok: false, error: 'forbidden' });
         return;
       }
@@ -1430,7 +1488,7 @@ function mountRoutes(ctx, config) {
     registeredFor = webServer;
     try {
       hostCtx.effect(
-        () => webServer.register({ kind: 'prefix', path: ROUTE_PREFIX, handler: createRouteHandler(ctx, config) }),
+        () => webServer.register({ kind: 'prefix', path: ROUTE_PREFIX, auth: 'required', handler: createRouteHandler(ctx, config) }),
         'tool-exposure: routes',
       );
     } catch (error) {
@@ -1455,6 +1513,15 @@ export const inject = ['tools'];
 /** Cordis 插件入口。 */
 export function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig);
+
+  // DSH collects schema providers after selecting sections and before the
+  // presentation waterfall. A later prepended listener may rebind a preset.
+  const systemPrompt = optionalService(ctx, 'systemPrompt');
+  systemPrompt?.tools?.((context) => {
+    const names = globalMcpPromptNames(context, systemPrompt);
+    if (names) promptOrigins.set(context, names);
+    return { schemas: [] };
+  });
 
   ctx.on('agent/created', (payload) => {
     const agent = payload && payload.agent;
@@ -1525,7 +1592,7 @@ export function apply(ctx, rawConfig) {
 
   // 配置热重载后按原快照恢复限制。安装前已存在的会话保留宿主状态。
   try {
-    markLiveAgentsLegacy(ctx);
+    prepareLiveAgentPolicies(ctx, config);
     refreshAgentPolicies(ctx);
   } catch (error) {
     console.warn(`${TAG} unable to restore live agent policies: ${error instanceof Error ? error.message : String(error)}`);
@@ -1555,7 +1622,7 @@ export const __test = {
   globalToolNames,
   liftAllRestrictions,
   listRoles,
-  markLiveAgentsLegacy,
+  prepareLiveAgentPolicies,
   mountRoutes,
   normalizeMatchList,
   serverVisibleInView,
