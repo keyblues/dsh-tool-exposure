@@ -6,7 +6,7 @@
  *   - CSS classes referenced by the component but never defined (unstyled UI)
  *   - CSS classes defined but unreachable from the component (dead styles)
  *   - accidental JSX / extra requires / literal colors / missing guard headers
- *   - Host manifest shape (apply/inject/name, __test surface)
+ *   - Host manifest shape (apply/inject/name)
  *
  * Run: node test/static-checks.mjs
  */
@@ -17,7 +17,8 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
 const clientSource = readFileSync(join(ROOT, 'client.js'), 'utf8');
-const hostSource = readFileSync(join(ROOT, 'index.js'), 'utf8');
+const hostSource = ['index.js', 'policy.js', ...['agents','prompts','catalog','config','http','services'].map(name => 'host/' + name + '.js')]
+  .map(file => readFileSync(join(ROOT, file), 'utf8')).join('\n');
 
 let failures = 0;
 function check(name, fn) {
@@ -136,23 +137,12 @@ check('client: exposes no global state outside the module wrapper', () => {
 
 /* -------------------------- host: manifest ----------------------------- */
 
+const host = await import('../index.js');
 check('host: plugin export shape', () => {
-  ok(hostSource.includes('export function apply('), 'apply export');
-  ok(hostSource.includes("export const inject = ['tools']"), 'inject export');
-  ok(hostSource.includes('export const name ='), 'name export');
-});
-
-check('host: __test surface covers the tested helpers', () => {
-  for (const key of [
-    'applyAgentPolicy',
-    'buildInventory',
-    'liftAllRestrictions',
-    'normalizeDraft',
-    'resolveRolePolicy',
-    'refreshAgentPolicies',
-  ]) {
-    ok(hostSource.includes(key), `__test missing ${key}`);
-  }
+  eq(Object.keys(host).sort(), ['apply', 'inject', 'name'], 'Cordis export surface');
+  eq(host.name, 'dsh-tool-exposure', 'plugin name');
+  eq(host.inject, ['tools'], 'injected service');
+  ok(typeof host.apply === 'function', 'callable entry');
 });
 
 check('host: no accidental process/session mutations', () => {
@@ -182,7 +172,7 @@ check('manifest: cordis.patch.yml row matches the package', () => {
   ok(patchText.includes('discovery: true'), 'automatic provider discovery');
   ok(patchText.includes('sources: {}'), 'no preset tools or custom groups');
   eq(pkg.exports['./registry'], './registry.js', 'tracking provider export');
-  for (const file of ['index.js', 'registry.js', 'providers.js', 'session-policy.js', 'client.js', 'cordis.patch.yml']) {
+  for (const file of ['index.js', 'registry.js', 'providers.js', 'session-policy.js', 'client.js', 'policy.js', 'host', 'cordis.patch.yml']) {
     ok(pkg.files.includes(file), `runtime file is packaged: ${file}`);
   }
 });

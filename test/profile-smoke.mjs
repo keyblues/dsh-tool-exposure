@@ -49,7 +49,9 @@ async function verifyRouteAuthentication({ origin, launchUrl, headers }) {
 }
 
 async function verifyInstalledArchive(profile, archive) {
-  for (const file of ['package.json', 'index.js', 'registry.js']) {
+  const { stdout: files } = await run('tar', ['-tf', archive]);
+  for (const path of files.split(/\r?\n/).filter(path => /^package\/.+\.(js|json|yml)$/.test(path))) {
+    const file = path.slice('package/'.length);
     const { stdout } = await run('tar', ['-xOf', archive, `package/${file}`], { encoding: 'buffer' });
     assert.deepEqual(readFileSync(join(profile, 'node_modules', packageName, file)), stdout, `installed ${file} matches the candidate archive`);
   }
@@ -60,7 +62,7 @@ export async function runProfileSmoke(installed, options = {}) {
   let cliManifest;
   try { cliManifest = installed.resolve('@deepseek-ai/dsh/package.json'); }
   catch (error) {
-    if (error.code !== 'MODULE_NOT_FOUND' || options.packageSpec) throw error;
+    if (process.env.DSH_TEST_INSTALL_DIR || error.code !== 'MODULE_NOT_FOUND' || options.packageSpec) throw error;
     console.log('SKIP profile smoke: the DSH CLI is not installed with the runtime dependencies.');
     return;
   }
@@ -84,6 +86,7 @@ export async function runProfileSmoke(installed, options = {}) {
   let child;
   let closed;
   let logs = '';
+  let candidateActive = !options.upgradeArchive;
 
   async function install(specifier) {
     await run(process.execPath, [cliBin, 'plugin', '--profile', 'web', 'add', specifier, '--ignore-scripts'], {
@@ -143,6 +146,7 @@ export async function runProfileSmoke(installed, options = {}) {
     const stopped = await Promise.race([closed.then(() => true), delay(5000, false)]);
     assert.ok(stopped, 'isolated DSH did not stop');
     child = undefined;
+    if (candidateActive) assert.ok(!logs.includes('duplicate prefix route "/plugins/dsh-tool-exposure"'), 'duplicate plugin route during reload');
   }
 
   try {
@@ -255,6 +259,18 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(inventory.roles.find((role) => role.id === 'standard').name, undefined);
     assert.equal(inventory.roles.find((role) => role.id === 'review-assistant').name, '评审助手');
     assert.deepEqual(inventory.sources, []);
+    if (candidateActive) {
+      const response = await fetch(origin + routePath + '/inventory', {
+        headers: { ...headers, 'x-dsh-tool-exposure-catalog': 'refs-v1' },
+      });
+      const compact = await response.json();
+      assert.equal(compact.catalogFormat, 'refs-v1');
+      for (const role of inventory.roles) {
+        const rows = compact.roleTools[role.id] ?? compact.globalTools;
+        assert.deepEqual(rows.map(item => typeof item === 'number' ? compact.globalTools[item] : item), inventory.roleTools[role.id]);
+      }
+      console.log('PASS profile: compact inventory reconstructs every role. JSON bytes', Buffer.byteLength(JSON.stringify(inventory)), '->', Buffer.byteLength(JSON.stringify(compact)));
+    }
     const standard = inventory.roleTools.standard;
     assert.ok(standard?.length > 1, 'real standard preset tools are present');
     assert.ok(standard.some((tool) => tool.source === '@official' && tool.provider?.official));
@@ -362,6 +378,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       await stopHost();
       await install(options.upgradeArchive);
       await verifyInstalledArchive(profile, options.upgradeArchive);
+      candidateActive = true;
       const upgraded = await startHost();
       await verifyRouteAuthentication(upgraded);
       assert.deepEqual(upgraded.inventory.mcpServers, expectedMcpServers);
@@ -373,6 +390,17 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       assert.deepEqual(effective.visible, filtered.visible);
       assert.deepEqual(effective.servers, expectedPromptVisibility);
       console.log('PASS package upgrade: DSH boots the candidate archive and retains the saved policy');
+      if (options.rollbackArchive) {
+        await stopHost();
+        candidateActive = false;
+        await install(options.rollbackArchive);
+        await verifyInstalledArchive(profile, options.rollbackArchive);
+        const restored = await startHost();
+        assert.equal(restored.inventory.configVersion, mcpSave.body.configVersion);
+        const after = await fetch(restored.origin + routePath + '/effective?role=standard', { headers: restored.headers });
+        assert.deepEqual(await after.json(), effective);
+        console.log('PASS package rollback: previous archive restored with identical effective rules');
+      }
     } else {
       assert.deepEqual(filtered.servers, expectedPromptVisibility);
       console.log('PASS profile: the saved server policy also reports per-server prompt visibility');

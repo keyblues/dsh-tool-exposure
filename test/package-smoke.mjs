@@ -14,5 +14,10 @@ const candidate = resolve(archive);
 const version = JSON.parse(readFileSync(installed.resolve('@deepseek-ai/dsh/package.json'), 'utf8')).version;
 const previous = version.startsWith('0.2.') ? '1.0.2' : '1.2.0';
 
-await runProfileSmoke(installed, { packageSpec: candidate });
-await runProfileSmoke(installed, { packageSpec: `dsh-tool-exposure@${previous}`, upgradeArchive: candidate });
+if (process.argv[3]) {
+  const rollbackArchive = resolve(process.argv[3]);
+  await runProfileSmoke(installed, { packageSpec: rollbackArchive, upgradeArchive: candidate, rollbackArchive });
+} else {
+  await runProfileSmoke(installed, { packageSpec: candidate });
+  await runProfileSmoke(installed, { packageSpec: `dsh-tool-exposure@${previous}`, upgradeArchive: candidate });
+}

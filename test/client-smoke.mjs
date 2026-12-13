@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { __test as Host } from '../index.js';
+import * as Host from './host-api.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLIENT = join(HERE, '..', 'client.js');
 const source = readFileSync(CLIENT, 'utf8');
@@ -1179,6 +1179,7 @@ renderOnce();
 click(currentSaveButton());
 await settle();
 check('global MCP: saving one server switch only affects tools in that group', () => {
+  if (!texts().includes('MCP 服务器 · 提示词已隐藏') || !texts().includes('MCP 服务器 · 提示词已开启')) throw new Error('prompt state missing');
   const body = lastSavedDraft();
   if (body.roles.reviewer.groups['@mcp/ida'] !== 'off' || body.roles.reviewer.groups['@mcp/notes'] !== undefined) {
     throw new Error('wrong server group overrides');

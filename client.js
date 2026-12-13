@@ -35,11 +35,203 @@ window.__ModuleLoader__.load({
     /** Guard header the Host requires; it rejects every request without it with 403. */
     const GUARD_HEADERS = { 'x-dsh-tool-exposure-plugin': '1' };
 
-    /** Source-id rule enforced by the Host's normalizeDraft() (first char must be a letter). */
+    // BEGIN generated policy.js
+    // Pure policy rules. The DSH browser loader needs a single classic script.
+    // npm run build embeds this module in client.js. Keep it free of imports.
     const SOURCE_ID_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
-    /** Match limits enforced by the Host; keep the UI in sync. */
     const MAX_MATCH_ITEM_LENGTH = 256;
     const MAX_MATCH_TOTAL_LENGTH = 4096;
+    /** Server names DSH accepts for MCP clients; reused for prompt-section names. */
+    const MCP_SERVER_NAME = /^[A-Za-z0-9_-]{1,32}$/;
+
+    function isObject(value) {
+      return value !== null && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    function splitMatch(raw) {
+      const values = Array.isArray(raw) ? raw : [raw];
+      return values.flatMap(value => typeof value === 'string' ? value.split(',') : [])
+        .map(value => value.trim()).filter(Boolean);
+    }
+
+    function matchTooLong(items) {
+      return items.some(item => item.length > MAX_MATCH_ITEM_LENGTH)
+        || items.reduce((sum, item) => sum + item.length, 0) > MAX_MATCH_TOTAL_LENGTH;
+    }
+
+    /**
+     * 通配符（* 与 ?）匹配器；其余字符按字面量处理。
+     *
+     * 不能用 `new RegExp('.*a.*a.*b')` 这类做法：失败匹配会指数级回溯（实测 8 个 `*a`
+     * 就要 100+ 秒），而 match 来自配置，能经 /save 或手改 YAML 植入，会把单线程 Host
+     * 卡死。这里用双指针 + 单星回溯，最坏 O(n*m)，不回溯爆炸。
+     */
+    function globToRegExp(pattern) {
+      const source = String(pattern);
+      return {
+        test(name) {
+          const text = String(name);
+          let si = 0;
+          let pi = 0;
+          let star = -1;
+          let mark = 0;
+          while (si < text.length) {
+            if (pi < source.length && (source[pi] === '?' || (source[pi] !== '*' && source[pi] === text[si]))) {
+              si += 1;
+              pi += 1;
+            } else if (pi < source.length && source[pi] === '*') {
+              star = pi;
+              pi += 1;
+              mark = si;
+            } else if (star >= 0) {
+              pi = star + 1;
+              mark += 1;
+              si = mark;
+            } else {
+              return false;
+            }
+          }
+          while (pi < source.length && source[pi] === '*') pi += 1;
+          return pi === source.length;
+        },
+      };
+    }
+
+    /** Stable automatic group identities are independent of tool names and registration order. */
+    function providerGroup(provider) {
+      if (provider === null || provider === undefined || typeof provider.plugin !== 'string' || provider.plugin === '') {
+        return { id: '@unknown', label: 'Unknown provider', kind: 'unknown' };
+      }
+      if (typeof provider.mcpServer === 'string' && MCP_SERVER_NAME.test(provider.mcpServer)) {
+        return { id: `@mcp/${provider.mcpServer}`, label: provider.mcpServer, kind: 'mcp' };
+      }
+      if (provider.official === true) return { id: '@official', label: 'Official tools', kind: 'official' };
+      return { id: `@plugin/${provider.plugin}`, label: provider.plugin, kind: 'plugin' };
+    }
+
+    /**
+     * 全局 MCP 按服务器归组，其余官方工具归在一起。其他工具优先匹配自定义组。
+     * 关闭 discovery 时只使用自定义 sources 的第一个匹配组。
+     *
+     * @param {string[]} servers 已配置但可能没有工具的 MCP 服务器名；
+     *   自动发现模式下为它们建立零工具组，用来管理 instructions/资源提示词。
+     */
+    function buildToolIndex(config, names, catalog = [], servers = []) {
+      names = names.filter(name => name !== 'run_code');
+      const groups = [];
+      for (const [id, source] of Object.entries(config.sources)) {
+        const match = Array.isArray(source.match) ? source.match : splitMatch(source.match);
+        groups.push({
+          id,
+          label: source.label,
+          match,
+          matchers: match.map(globToRegExp),
+          tools: [],
+        });
+      }
+      const owner = new Map();
+      const ungrouped = [];
+      const providers = new Map(catalog.map((tool) => [tool.name, tool.provider || null]));
+      const automatic = new Map();
+      const automaticGroup = (source) => {
+        if (!automatic.has(source.id)) {
+          automatic.set(source.id, { ...source, automatic: true, match: [], matchers: [], tools: [] });
+        }
+        return automatic.get(source.id);
+      };
+      const prioritized = (group) => group.kind === 'official' || group.kind === 'mcp';
+      for (const name of names) {
+        const provider = providers.get(name) || null;
+        const detected = config.discovery ? providerGroup(provider) : null;
+        let hit = detected && prioritized(detected) ? automaticGroup(detected) : null;
+        for (const group of hit === null ? groups : []) {
+          if (group.matchers.some((matcher) => matcher.test(name))) {
+            hit = group;
+            break;
+          }
+        }
+        if (hit === null && detected) hit = automaticGroup(detected);
+        if (hit === null) {
+          ungrouped.push(name);
+        } else {
+          hit.tools.push(name);
+          owner.set(name, hit.id);
+        }
+      }
+      const rank = { official: 0, mcp: 1, plugin: 2, unknown: 3 };
+      // 没有工具的服务器也要成组：组的开关同时管理它在系统提示词里的
+      // instructions section 与服务器名单中的出现。
+      if (config.discovery) {
+        for (const server of servers) {
+          if (typeof server !== 'string' || !MCP_SERVER_NAME.test(server)) continue;
+          const id = `@mcp/${server}`;
+          if (automatic.has(id)) continue;
+          automaticGroup({ id, label: server, kind: 'mcp' });
+        }
+      }
+      const discovered = [...automatic.values()].sort((left, right) =>
+        rank[left.kind] - rank[right.kind] || left.label.localeCompare(right.label));
+      groups.unshift(...discovered.filter(prioritized));
+      groups.push(...discovered.filter((group) => !prioritized(group)));
+      const managed = [...owner.keys()];
+      return { groups, owner, ungrouped, managed, providers };
+    }
+
+    /** 某角色的原始配置项；未配置返回 null。 */
+    function roleEntryOf(config, roleId) {
+      if (typeof roleId !== 'string' || roleId === '') return null;
+      return Object.prototype.hasOwnProperty.call(config.roles, roleId) ? config.roles[roleId] : null;
+    }
+
+    function baselineToolVisible(mode, groupValue) {
+      if (groupValue === 'on') return true;
+      if (groupValue === 'off') return false;
+      return mode !== 'allow';
+    }
+
+    function isToolVisible(mode, groupId, overrides, name) {
+      const value = overrides?.tools?.[name];
+      if (value === 'on' || value === 'off') return value === 'on';
+      return baselineToolVisible(mode, overrides?.groups?.[groupId]);
+    }
+
+    function resolveRolePolicy(config, roleId, index) {
+      const entry = roleEntryOf(config, roleId);
+      const mode = entry?.mode ?? (config.unlisted === 'closed' ? 'allow' : 'open');
+      const groupOverrides = entry?.groups ?? {};
+      const visible = new Set();
+      const hidden = new Set();
+      for (const [name, id] of index.owner) {
+        (isToolVisible(mode, id, entry, name) ? visible : hidden).add(name);
+      }
+      // An individual tool exception never re-enables a disabled server's prompt.
+      const serverPrompts = new Map();
+      const serverTools = new Map();
+      for (const group of index.groups) {
+        if (group.kind !== 'mcp') continue;
+        const server = group.id.slice(5);
+        const enabled = baselineToolVisible(mode, groupOverrides[group.id]);
+        const allowed = group.tools.filter(name => visible.has(name));
+        if (group.tools.length) serverTools.set(server, allowed);
+        serverPrompts.set(server, enabled && (!group.tools.length || allowed.length > 0));
+      }
+      // A server can start providing instructions or resources without changing the tool registry.
+      if (config.discovery) {
+        for (const [id, value] of Object.entries(groupOverrides)) {
+          if (!id.startsWith('@mcp/')) continue;
+          const server = id.slice(5);
+          if (MCP_SERVER_NAME.test(server) && !serverPrompts.has(server)) serverPrompts.set(server, value === 'on');
+        }
+      }
+      return { mode, configured: entry !== null, visible, hidden, serverPrompts, serverTools };
+    }
+
+    /** 策略视图里单个服务器的提示词可见性（未成组的服务器按 mode 回退）。 */
+    function serverVisibleInView(view, server) {
+      if (typeof server !== 'string') return false;
+      return view.serverPrompts.get(server) ?? (view.mode !== 'allow');
+    }
+    // END generated policy.js
 
     /** After a save the Host row reloads; wait, then rescan with bounded retries. */
     const SAVE_RESCAN_DELAY_MS = 800;
@@ -108,6 +300,8 @@ window.__ModuleLoader__.load({
         unknownProvider: 'Unknown provider',
         providerLabel: 'Provided by {plugin}',
         mcpServer: 'MCP server',
+        promptShown: 'Prompt enabled',
+        promptHidden: 'Prompt hidden',
         mcpPromptOnly: 'no tools · this switch also controls the server’s prompt text',
         automaticGroup: 'Detected from registrations',
         noGlobalTools: 'This role has no manageable tools.',
@@ -248,6 +442,8 @@ window.__ModuleLoader__.load({
         unknownProvider: '来源未知',
         providerLabel: '提供插件：{plugin}',
         mcpServer: 'MCP 服务器',
+        promptShown: '提示词已开启',
+        promptHidden: '提示词已隐藏',
         mcpPromptOnly: '无工具 · 开关同时控制该服务器的提示词',
         automaticGroup: '根据注册来源自动识别',
         noGlobalTools: '此角色暂无可管理的工具。',
@@ -425,10 +621,6 @@ window.__ModuleLoader__.load({
       return id === 'global' && value === 'Global tools' ? t('globalTools') : value === '' ? id : value;
     }
 
-    function isObject(value) {
-      return value !== null && typeof value === 'object' && !Array.isArray(value);
-    }
-
     function errorTextOf(error) {
       return error instanceof Error && error.message !== '' ? error.message : String(error);
     }
@@ -454,49 +646,6 @@ window.__ModuleLoader__.load({
       let index = 1;
       while (Object.prototype.hasOwnProperty.call(sources, `group-${index}`)) index += 1;
       return `group-${index}`;
-    }
-
-    function splitMatch(text) {
-      return asText(text)
-        .split(',')
-        .map((item) => item.trim())
-        .filter((item) => item !== '');
-    }
-
-    /**
-     * 通配符匹配器（* 与 ?，其余按字面量）。用双指针 + 单星回溯，最坏 O(n*m)：
-     * 不能编译成 `.*` 链正则——长/恶意 match 会在渲染期指数回溯或直接抛
-     * "Invalid regular expression"，把整页打崩。
-     */
-    function globToRegExp(pattern) {
-      const source = String(pattern);
-      return {
-        test(name) {
-          const text = String(name);
-          let si = 0;
-          let pi = 0;
-          let star = -1;
-          let mark = 0;
-          while (si < text.length) {
-            if (pi < source.length && (source[pi] === '?' || source[pi] === text[si])) {
-              si += 1;
-              pi += 1;
-            } else if (pi < source.length && source[pi] === '*') {
-              star = pi;
-              pi += 1;
-              mark = si;
-            } else if (star >= 0) {
-              pi = star + 1;
-              mark += 1;
-              si = mark;
-            } else {
-              return false;
-            }
-          }
-          while (pi < source.length && source[pi] === '*') pi += 1;
-          return pi === source.length;
-        },
-      };
     }
 
     /**
@@ -536,6 +685,7 @@ window.__ModuleLoader__.load({
           ? { ...GUARD_HEADERS, accept: 'application/json', 'content-type': 'application/json' }
           : { ...GUARD_HEADERS, accept: 'application/json' },
       };
+      if (url === ROUTE_INVENTORY) init.headers['x-dsh-tool-exposure-catalog'] = 'refs-v1';
       if (hasBody) init.body = options.body;
       const response = await fetch(url, init);
       let payload = null;
@@ -560,6 +710,17 @@ window.__ModuleLoader__.load({
           typeof payload.error === 'string' && payload.error !== '' ? payload.error : `HTTP ${response.status}`,
         );
       }
+      if (payload.catalogFormat === 'refs-v1') {
+        const global = payload.globalTools;
+        for (const [id, items] of Object.entries(payload.roleTools)) {
+          payload.roleTools[id] = items.map(item => {
+            if (isObject(item)) return item;
+            if (!Number.isInteger(item) || !global[item]) throw new Error(t('loadFailedTitle'));
+            return global[item];
+          });
+        }
+        payload.tools = global;
+      }
       return payload;
     }
 
@@ -577,7 +738,7 @@ window.__ModuleLoader__.load({
           match: Array.isArray(source.match) ? source.match.join(', ') : '',
         };
       }
-      const roles = {};
+      const roles = Object.create(null);
       for (const role of Array.isArray(payload.roles) ? payload.roles : []) {
         if (!isObject(role) || typeof role.id !== 'string' || role.id === '') continue;
         roles[role.id] = {
@@ -591,7 +752,7 @@ window.__ModuleLoader__.load({
       // 页面不渲染它们（没有对应角色卡片），但绝不能因为一次保存就静默删掉。
       if (isObject(payload.orphanRoles)) {
         for (const roleId of Object.keys(payload.orphanRoles)) {
-          if (typeof roleId !== 'string' || roleId === '' || roles[roleId] !== undefined) continue;
+          if (typeof roleId !== 'string' || roleId === '' || Object.hasOwn(roles, roleId)) continue;
           const role = payload.orphanRoles[roleId];
           if (!isObject(role)) continue;
           roles[roleId] = {
@@ -605,91 +766,6 @@ window.__ModuleLoader__.load({
       return { discovery: payload.discovery === true, unlisted: payload.unlisted === 'closed' ? 'closed' : 'open', sources, roles };
     }
 
-    function buildLocalIndex(sources, names, discovery = false, catalog = [], servers = []) {
-      const groups = [];
-      for (const id of Object.keys(sources)) {
-        const source = sources[id];
-        const match = splitMatch(source.match);
-        groups.push({
-          id,
-          label: groupLabel(id, source.label),
-          match,
-          matchers: match.map(globToRegExp),
-          tools: [],
-        });
-      }
-      const owner = new Map();
-      const ungrouped = [];
-      const providers = new Map(catalog.map((tool) => [tool.name, tool.provider || null]));
-      const automatic = new Map();
-      const automaticGroup = (provider, mcpServer) => {
-        const official = provider?.official === true;
-        const known = typeof provider?.plugin === 'string' && provider.plugin !== '';
-        const id = mcpServer ? `@mcp/${mcpServer}` : official ? '@official' : known ? `@plugin/${provider.plugin}` : '@unknown';
-        if (!automatic.has(id)) {
-          const kind = mcpServer ? 'mcp' : official ? 'official' : known ? 'plugin' : 'unknown';
-          automatic.set(id, {
-            id, label: mcpServer || groupLabel(id, known ? provider.plugin : ''), kind, automatic: true,
-            match: [], matchers: [], tools: [],
-          });
-        }
-        return automatic.get(id);
-      };
-      const prioritized = (group) => group.kind === 'official' || group.kind === 'mcp';
-      for (const name of names) {
-        const provider = providers.get(name) || null;
-        const server = typeof provider?.mcpServer === 'string' ? provider.mcpServer : '';
-        let hit = discovery && (server || provider?.official === true) ? automaticGroup(provider, server) : null;
-        for (const group of hit === null ? groups : []) {
-          if (group.matchers.some((matcher) => matcher.test(name))) {
-            hit = group;
-            break;
-          }
-        }
-        if (hit === null && discovery) hit = automaticGroup(provider, server);
-        if (hit === null) ungrouped.push(name);
-        else {
-          hit.tools.push(name);
-          owner.set(name, hit.id);
-        }
-      }
-      // 与 Host 半一致：没有工具的 MCP 服务器也成组，开关管理其提示词可见性。
-      if (discovery) {
-        for (const server of servers) {
-          if (typeof server !== 'string' || server === '' || !/^[A-Za-z0-9_-]{1,32}$/.test(server)) continue;
-          const id = `@mcp/${server}`;
-          if (!automatic.has(id)) {
-            automatic.set(id, {
-              id, label: server, kind: 'mcp', automatic: true, match: [], matchers: [], tools: [],
-            });
-          }
-        }
-      }
-      const rank = { official: 0, mcp: 1, plugin: 2, unknown: 3 };
-      const discovered = [...automatic.values()].sort((left, right) =>
-        rank[left.kind] - rank[right.kind] || left.label.localeCompare(right.label));
-      groups.unshift(...discovered.filter(prioritized));
-      groups.push(...discovered.filter((group) => !prioritized(group)));
-      const managed = names.filter((name) => owner.has(name));
-      return { groups, owner, ungrouped, managed, providers, registered: new Set(names) };
-    }
-
-    function baselineToolVisible(mode, groupValue) {
-      let visible = mode !== 'allow';
-      if (groupValue === 'on') visible = true;
-      else if (groupValue === 'off') visible = false;
-      return visible;
-    }
-
-    function isToolVisible(mode, groupId, overrides, name) {
-      const groups = isObject(overrides) && isObject(overrides.groups) ? overrides.groups : {};
-      const tools = isObject(overrides) && isObject(overrides.tools) ? overrides.tools : {};
-      let visible = baselineToolVisible(mode, groups[groupId]);
-      if (tools[name] === 'on') visible = true;
-      else if (tools[name] === 'off') visible = false;
-      return visible;
-    }
-
     function groupStateOf(mode, groupId, tools, overrides) {
       if (!Array.isArray(tools) || tools.length === 0) return 'none';
       let visible = 0;
@@ -698,17 +774,8 @@ window.__ModuleLoader__.load({
       return visible === tools.length ? 'all' : 'partial';
     }
 
-    /** 零工具 MCP 服务器组：开关直接写组覆盖，状态由覆盖与 mode 基线决定。 */
-    function serverGroupStateOf(mode, overrides, groupId) {
-      const groups = isObject(overrides) && isObject(overrides.groups) ? overrides.groups : {};
-      const value = groups[groupId];
-      if (value === 'on') return 'all';
-      if (value === 'off') return 'none';
-      return mode === 'allow' ? 'none' : 'all';
-    }
-
     function ensureRoleEntry(draft, roleId) {
-      const stored = isObject(draft.roles) ? draft.roles[roleId] : undefined;
+      const stored = roleEntryOf(draft, roleId);
       const base = isObject(stored) ? stored : null;
       const configured = base !== null && base.configured === true;
       const mode = configured ? (base.mode === 'allow' ? 'allow' : 'open') : draft.unlisted === 'closed' ? 'allow' : 'open';
@@ -757,10 +824,7 @@ window.__ModuleLoader__.load({
           const label = asText(source.label);
           return fill(t('manageEmptyMatch'), { label: label === '' ? id : label });
         }
-        if (
-          items.some((item) => item.length > MAX_MATCH_ITEM_LENGTH) ||
-          items.reduce((sum, item) => sum + item.length, 0) > MAX_MATCH_TOTAL_LENGTH
-        ) {
+        if (matchTooLong(items)) {
           return t('manageMatchTooLong');
         }
       }
@@ -1133,7 +1197,7 @@ window.__ModuleLoader__.load({
       const toggleServerGroup = (roleId, groupId) => {
         updateDraft((current) => {
           const entry = ensureRoleEntry(current, roleId);
-          const state = serverGroupStateOf(entry.mode, entry, groupId);
+          const state = baselineToolVisible(entry.mode, entry.groups[groupId]) ? 'all' : 'none';
           const desired = state === 'all' ? 'off' : 'on';
           const baseline = entry.mode === 'allow' ? 'off' : 'on';
           const groups = { ...entry.groups };
@@ -1219,8 +1283,8 @@ window.__ModuleLoader__.load({
             const toolNames = (Array.isArray(catalog) ? catalog : [])
               .filter((tool) => typeof tool?.name === 'string' && tool.name !== '')
               .map((tool) => tool.name);
-            const before = buildLocalIndex(current.sources, toolNames);
-            const after = buildLocalIndex(sources, toolNames);
+            const before = buildToolIndex(current, toolNames);
+            const after = buildToolIndex({ ...current, sources }, toolNames);
             detachedTools = before.groups.find((group) => group.id === id)?.tools.filter((name) => !after.owner.has(name)) ?? [];
           }
           const roles = {};
@@ -1294,69 +1358,69 @@ window.__ModuleLoader__.load({
 
       /* --------------------------- 派生数据 --------------------------- */
 
-      const groupLocale = [t('officialTools'), t('unknownProvider'), t('globalTools')].join('\0');
-      const view = React.useMemo(() => {
-        if (inventory === null || draft === null) return null;
-        const validTools = (items) => (Array.isArray(items) ? items : []).filter(
-          (tool) => isObject(tool) && typeof tool.name === 'string' && tool.name !== '',
-        );
-        const tools = validTools(inventory.tools);
-        const globalTools = validTools(Array.isArray(inventory.globalTools) ? inventory.globalTools : inventory.tools);
-        const mcpServerNames = (Array.isArray(inventory.mcpServers) ? inventory.mcpServers : [])
-          .map((item) => (isObject(item) && typeof item.name === 'string' ? item.name : ''))
-          .filter((name) => name !== '');
-        const catalogForRole = (id) => draft.discovery && isObject(inventory.roleTools) && Object.prototype.hasOwnProperty.call(inventory.roleTools, id)
-          ? validTools(inventory.roleTools[id]) : globalTools;
-        const makeIndex = (catalog) => buildLocalIndex(draft.sources, catalog.map((tool) => tool.name), draft.discovery, catalog, mcpServerNames);
-        const fallbackMode = draft.unlisted === 'closed' ? 'allow' : 'open';
+      // Editing a role or switching tabs does not change catalog ownership.
+      const catalogs = React.useMemo(() => {
+        if (!inventory || !draft) return null;
+        const valid = rows => (Array.isArray(rows) ? rows : []).filter(tool =>
+          typeof tool?.name === 'string' && tool.name && tool.name !== 'run_code');
+        const servers = (inventory.mcpServers ?? []).map(item => item?.name);
+        const make = rows => {
+          const catalog = valid(rows);
+          const index = buildToolIndex(draft, catalog.map(tool => tool.name), catalog, servers);
+          return { index, descriptions: new Map(catalog.map(tool => [tool.name, tool.description || ''])) };
+        };
+        const global = make(inventory.globalTools ?? inventory.tools);
+        const roles = new Map();
+        for (const role of inventory.roles ?? []) {
+          if (typeof role?.id !== 'string' || !role.id) continue;
+          const rows = draft.discovery && Object.hasOwn(inventory.roleTools ?? {}, role.id) ? inventory.roleTools[role.id] : null;
+          roles.set(role.id, rows ? make(rows) : global);
+        }
+        return { global, roles };
+      }, [inventory, draft?.discovery, draft?.sources]);
+
+      const policies = React.useMemo(() => {
+        if (!catalogs) return null;
         const roleViews = Object.create(null);
         const inactive = [];
-        for (const role of Array.isArray(inventory.roles) ? inventory.roles : []) {
-          if (!isObject(role) || typeof role.id !== 'string' || role.id === '') continue;
-          const stored = draft.roles[role.id];
-          const configured = isObject(stored) && stored.configured === true;
-          const mode = configured ? (stored.mode === 'allow' ? 'allow' : 'open') : fallbackMode;
-          const overrides = configured ? stored : { groups: {}, tools: {} };
-          const index = makeIndex(catalogForRole(role.id));
+        const rules = serializeDraft(draft);
+        const matchProblem = draftProblemOf(draft);
+        for (const role of inventory.roles ?? []) {
+          if (!catalogs.roles.has(role?.id)) continue;
+          const { index } = catalogs.roles.get(role.id);
+          const policy = resolveRolePolicy(rules, role.id, index);
+          const { configured, visible, hidden } = policy;
+          const overrides = roleEntryOf(rules, role.id);
           // Compare against this preset's draft index. A failed preset mount
           // only has a fallback catalog and cannot establish absence.
-          if (configured && role.catalogComplete && !role.broken) {
+          if (configured && role.catalogComplete && !role.broken && !matchProblem) {
             const groupIds = new Set(index.groups.map((group) => group.id));
             for (const [key, value] of Object.entries(overrides.groups)) {
               if (!groupIds.has(key) && (draft.discovery || !key.startsWith('@'))) {
                 inactive.push({ roleId: role.id, field: 'groups', key, value });
               }
             }
+            // A switch to manual mode can leave installed tools temporarily unmanaged.
+            const inherited = !draft.discovery && Object.hasOwn(inventory.roleTools ?? {}, role.id)
+              ? new Set(inventory.roleTools[role.id].map(tool => tool.name)) : null;
             for (const [key, value] of Object.entries(overrides.tools)) {
-              if (!index.owner.has(key)) inactive.push({ roleId: role.id, field: 'tools', key, value });
+              if (index.providers.has(key) || inherited?.has(key)) continue;
+              inactive.push({ roleId: role.id, field: 'tools', key, value });
             }
           }
-          const visible = new Set();
-          const groupState = {};
-          for (const group of index.groups) groupState[group.id] = { visible: 0, total: group.tools.length };
-          for (const name of index.managed) {
-            const groupId = index.owner.get(name);
-            if (!isToolVisible(mode, groupId, overrides, name)) continue;
-            visible.add(name);
-            if (groupState[groupId] !== undefined) groupState[groupId].visible += 1;
+          const groupState = Object.create(null);
+          for (const group of index.groups) {
+            let count = 0;
+            for (const name of group.tools) if (visible.has(name)) count++;
+            groupState[group.id] = { visible: count, total: group.tools.length };
           }
           roleViews[role.id] = {
-            index,
-            mode,
-            configured,
-            overrides,
-            visible,
-            visibleList: index.managed.filter((name) => visible.has(name)),
-            hiddenList: index.managed.filter((name) => !visible.has(name)),
-            groupState,
+            index, ...policy, visibleList: [...visible], hiddenList: [...hidden], groupState,
           };
         }
-        const selectedTools = selectedRole === '' ? tools : catalogForRole(selectedRole);
-        const index = roleViews[selectedRole]?.index || makeIndex(selectedTools);
-        const descriptions = new Map();
-        for (const tool of selectedTools) descriptions.set(tool.name, typeof tool.description === 'string' ? tool.description : '');
-        return { index, roles: roleViews, descriptions, inactive };
-      }, [inventory, draft, selectedRole, groupLocale]);
+        return { roles: roleViews, inactive, problems: matchProblem };
+      }, [catalogs, inventory, draft]);
+      const view = policies && { ...policies, ...(catalogs.roles.get(selectedRole) ?? catalogs.global) };
 
       const draftSnapshot = React.useMemo(() => (draft === null ? '' : stableSnapshot(draft)), [draft]);
       const baselineSnapshot = React.useMemo(() => (baseline === null ? '' : stableSnapshot(baseline)), [baseline]);
@@ -1365,7 +1429,7 @@ window.__ModuleLoader__.load({
       const readonlyHint = inventory?.readonlyReason === 'interactive_required' ? t('interactiveRequired')
         : inventory?.readonlyReason === 'missing_entry' ? t('missingEntry') : t('readonlyHint');
       const locked = busy !== '' || !editable;
-      const problems = draft === null ? '' : draftProblemOf(draft);
+      const problems = policies?.problems ?? '';
       const roles = (inventory !== null && Array.isArray(inventory.roles) ? inventory.roles : []).filter(
         (role) => isObject(role) && typeof role.id === 'string' && role.id !== '',
       ).map((role) => ({ ...role, ...roleDisplayText(role) }));
@@ -1639,7 +1703,7 @@ window.__ModuleLoader__.load({
         // The official aggregate can contain several providers and has its own artwork.
         const provider = group.kind !== 'official' && first
           && group.tools.every((name) => providers.get(name)?.plugin === first.plugin) ? first : null;
-        const label = group.kind === 'plugin' && provider ? provider.bundleTitle : group.label;
+        const label = group.kind === 'plugin' && provider ? provider.bundleTitle : groupLabel(group.id, group.label);
         const groupMatch = label.toLowerCase().includes(query);
         const matchingTools = group.tools.filter((name) => {
           const visible = activeView?.visible.has(name) === true;
@@ -1652,7 +1716,7 @@ window.__ModuleLoader__.load({
         // 零工具的 MCP 服务器组：按服务器提示词可见性参与筛选，而不是按工具。
         const serverOnly = group.kind === 'mcp' && group.tools.length === 0;
         const serverState = serverOnly && activeView !== null
-          ? serverGroupStateOf(activeView.mode, activeView.overrides, group.id)
+          ? (serverVisibleInView(activeView, group.id.slice(5)) ? 'all' : 'none')
           : null;
         const serverPass = serverState !== null && groupMatch
           && (visibility === 'all' || (visibility === 'visible' ? serverState === 'all' : serverState !== 'all'));
@@ -1663,7 +1727,7 @@ window.__ModuleLoader__.load({
       const expandableGroups = filteredGroups.filter((group) => group.matchingTools.length > 0);
       const hasCollapsedGroup = expandableGroups.some((group) => !group.open);
       const hasOpenGroup = filteredGroups.some((group) => group.open);
-      const hasManageableTools = view.index.managed.length > 0;
+      const hasManageableTools = view.index.managed.length > 0 || view.index.groups.some(group => group.kind === 'mcp');
       const groupRows = filteredGroups.map((group) => {
         const isOpen = group.open;
         const emptyLabel = group.serverOnly
@@ -1674,6 +1738,9 @@ window.__ModuleLoader__.load({
           detail = group.provider?.plugin === group.label ? '' : group.provider?.plugin;
         } else if (group.kind === 'mcp') {
           detail = t('mcpServer');
+          if (activeView && !group.serverOnly) {
+            detail += ' · ' + (serverVisibleInView(activeView, group.id.slice(5)) ? t('promptShown') : t('promptHidden'));
+          }
         } else if (group.automatic) {
           detail = t('automaticGroup');
         } else {

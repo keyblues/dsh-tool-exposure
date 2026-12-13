@@ -53,7 +53,8 @@ const installed = createRequire(join(anchor || process.cwd(), 'package.json'));
 let cliManifestPath;
 try {
   cliManifestPath = installed.resolve('@deepseek-ai/dsh/package.json');
-} catch {
+} catch (error) {
+  if (process.env.DSH_TEST_INSTALL_DIR || error.code !== 'MODULE_NOT_FOUND') throw error;
   console.log('SKIP prompt live: the DSH CLI is not installed with the runtime dependencies.');
   process.exit(0);
 }
@@ -67,7 +68,8 @@ const profilePrefix = 'dsh-tool-exposure-live-';
 /* Resolve the plugin's own imports the same way the other integration checks do. */
 let toolsEntry;
 try { toolsEntry = installed.resolve('@deepseek-ai/dsh-tools'); }
-catch {
+catch (error) {
+  if (process.env.DSH_TEST_INSTALL_DIR || error.code !== 'MODULE_NOT_FOUND') throw error;
   console.log('SKIP prompt live: dsh-tools is unavailable.');
   process.exit(0);
 }

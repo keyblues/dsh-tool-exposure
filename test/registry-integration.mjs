@@ -26,7 +26,7 @@ const installed = createRequire(join(anchor, 'package.json'));
 let toolsEntry;
 try { toolsEntry = installed.resolve('@deepseek-ai/dsh-tools'); }
 catch (error) {
-  if (error.code !== 'MODULE_NOT_FOUND') throw error;
+  if (process.env.DSH_TEST_INSTALL_DIR || error.code !== 'MODULE_NOT_FOUND') throw error;
   console.log('SKIP registry integration: install the declared devDependencies or set DSH_TEST_INSTALL_DIR.');
   process.exit(0);
 }
@@ -48,7 +48,8 @@ const pipeline = typeof ToolsService.prototype.setRoot === 'function'
   ? await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-tools/pipeline')).href) : null;
 const { createScope, scopeOf, scopeParentOf, bindScopeParent } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-scope')).href);
 const { default: Registry } = await import('../registry.js');
-const { apply: applyExposure, __test: Host } = await import('../index.js');
+const Host = await import('./host-api.mjs');
+const { apply: applyExposure } = await import('../index.js');
 
 const root = new Context();
 root.provide('systemPrompt', { tools() { return () => {}; } });
@@ -179,6 +180,37 @@ try {
   const executable = (name, agent) => pipeline ? tools.get(name, agent) : tools.executable(name, agent);
   try {
     await lifecycle.inertia;
+    if (pipeline) {
+      const { PtcToolRegistry } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-tool-registry-ptc')).href);
+      const { agent: ptcAgent } = openAgent(presetA.key);
+      const ptc = new PtcToolRegistry(ptcAgent.ctx, { name: 'run_code', runtime: { language: 'typescript' } });
+      const unset = ptcAgent.ctx.tools.setRoot(ptc);
+      const included = new Map();
+      const provider = root.extend({ [entryKey]: { options: { name: 'dsh-example-notes' } } });
+      const remove = provider.tools.include({
+        get: name => included.get(name), getAll: () => [...included.values()],
+      });
+      const capture = () => pipeline.ToolStep.capture(tools, ptcAgent);
+      try {
+        const first = capture();
+        assert.deepEqual(first.declarations.map(t => t.name), ['run_code']);
+        const sdk = ptc.renderSdk(first);
+        assert.ok(sdk.includes('notes_find') && !sdk.includes('same_prefix_calendar'));
+        const revision = tools.catalogRevision;
+        included.set('dynamic_note', definition('dynamic_note'));
+        const next = capture();
+        assert.equal(tools.catalogRevision, revision);
+        assert.ok(ptc.renderSdk(next).includes('dynamic_note'));
+        assert.ok(!ptc.renderSdk(first).includes('dynamic_note'), 'existing step remains pinned');
+        included.clear();
+        assert.ok(!ptc.renderSdk(capture()).includes('dynamic_note'));
+        assert.ok(ptc.renderSdk(next).includes('dynamic_note'));
+        console.log('PASS registry: actual PTC root, SDK and per-step bindings follow mutable inclusions');
+      } finally {
+        await remove();
+        await unset();
+      }
+    }
     const { agent: switching, binding } = openAgent(presetA.key);
     assert.ok(executable('notes_status', switching));
     const revision = tools.catalogRevision;
@@ -301,6 +333,7 @@ try {
     promptModules = await Promise.all(['@deepseek-ai/dsh-system-prompt', '@deepseek-ai/dsh-mcp-resources']
       .map((name) => import(pathToFileURL(installed.resolve(name)).href)));
   } catch (error) {
+    if (process.env.DSH_TEST_INSTALL_DIR || error.code !== 'MODULE_NOT_FOUND') throw error;
     console.log('SKIP mcp prompt integration:', error.code === 'MODULE_NOT_FOUND' ? 'DSH prompt or MCP resources runtime unavailable' : error.message);
   }
   if (promptModules) {
