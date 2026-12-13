@@ -54,7 +54,11 @@ README 的功能截图使用独立配置中的示例角色、插件和 MCP 服�
 
 更新 `package.json` 的版本并推送后，等对应提交的 Actions 检查通过，再在 GitHub 发布 Release。标签使用 `v` 加完整版本号，例如 `v1.0.2`。
 
-CI 在 DSH `0.2.2-rc.5` 和 `0.3.0-rc.1` 的独立 profile 中验证全新安装和保留规则升级，分别从 `1.0.2`、`1.2.0` 升级。0.3 集成测试还在临时宿主中加载官方桌面认证模块，用随机测试凭据验证保存、回读和清理。发布 Release 时，Actions 等两组验证通过，再通过 npm Trusted Publishing 发布 0.3 任务验证过的 `.tgz`。稳定版使用 `latest`，预发行版使用 `next`。
+CI 在 DSH `0.2.2-rc.5` 和 `0.3.0-rc.1` 的独立 profile 中验证全新安装和保留规则升级，分别从 `1.0.2`、`1.2.0` 升级。升级测试让运行中的插件管理器移除旧版，在官方工具服务上挂载标准角色，再安装并启用候选归档。先验证热启用结果与规则，再重启宿主核对持久化状态。0.3 集成测试还在临时宿主中加载官方桌面认证模块，用随机测试凭据验证保存、回读和清理。
+
+Cordis 卸载工具服务时，普通查询已无法获取服务，但旧服务仍可能等待会话等依赖释放。此时直接构造 ToolsService 子类会报 `service "tools" has been registered`。注册入口通过非严格查询找到原服务，等待其所有者完成卸载。排查升级时应区分 pnpm 安装结果和插件管理器的 `enable` 结果。
+
+发布 Release 时，Actions 等两组验证通过，再通过 npm Trusted Publishing 发布 0.3 任务验证过的 `.tgz`。稳定版使用 `latest`，预发行版使用 `next`。
 
 该包通过 `keyblues/dsh-tool-exposure` 仓库中的 `publish-npm.yml` 使用 Trusted Publishing。[npm 配置说明](https://docs.npmjs.com/trusted-publishers/)
 

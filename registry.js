@@ -45,7 +45,7 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
 };
 
 /** Official ToolsService with registration-owned provider metadata and preset catalog reads. */
-export default class ToolExposureRegistry extends StepTools {
+class ToolExposureRegistry extends StepTools {
   // DSH 0.3 owns "registrations" and passes it to native and PTC roots.
   exposureRecords = new Map();
   exposureIncludes = new Map();
@@ -127,3 +127,19 @@ export default class ToolExposureRegistry extends StepTools {
     }
   }
 }
+
+// On hot enable, Cordis stops exposing the old service before its dependent
+// agents finish unloading. The name stays reserved until that fiber settles.
+// The traced service's .ctx belongs to the caller, so await the original owner.
+export default {
+  name: 'ToolExposureRegistry',
+  inject: ToolsService.inject,
+  Config: ToolsService.Config,
+  async apply(ctx, config) {
+    if (!ctx.get('tools')) {
+      const previous = ctx.get('tools', false)?.[Symbol.for('cordis.original')];
+      if (previous instanceof ToolsService) await previous.ctx.fiber.await();
+    }
+    new ToolExposureRegistry(ctx, config);
+  },
+};
