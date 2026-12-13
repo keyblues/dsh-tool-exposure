@@ -96,7 +96,7 @@ export async function runProfileSmoke(installed, options = {}) {
     assert.ok(manifest.dsh.profile.bundles.includes(packageName), 'DSH activated the installed bundle');
   }
 
-  async function startHost() {
+  async function startHost({ hotUpgrade } = {}) {
     const probe = createServer();
     await new Promise((ready, reject) => { probe.once('error', reject); probe.listen(0, '127.0.0.1', ready); });
     const port = probe.address().port;
@@ -104,7 +104,8 @@ export async function runProfileSmoke(installed, options = {}) {
     const origin = `http://127.0.0.1:${port}`;
     logs = '';
     child = spawn(process.execPath, [cliBin, 'web', '--no-open', '--port', String(port)], {
-      cwd: project, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env,
+      cwd: project, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...env, FIXTURE_UPGRADE_ARCHIVE: hotUpgrade || '' },
     });
     const collect = (chunk) => { logs = (logs + chunk.toString()).slice(-65536); };
     child.stdout.on('data', collect);
@@ -113,10 +114,11 @@ export async function runProfileSmoke(installed, options = {}) {
       child.once('error', (error) => { logs += String(error); resolveClose(); });
       child.once('close', resolveClose);
     });
-    const deadline = Date.now() + 60000;
+    const deadline = Date.now() + (hotUpgrade ? 180000 : 60000);
     let launchUrl;
     let headers;
     while (Date.now() < deadline && child.exitCode === null && child.signalCode === null) {
+      if (hotUpgrade && logs.includes('HOT UPGRADE FAILED')) break;
       try {
         launchUrl ??= logs.match(/dsh web: (https?:\/\/\S+)/)?.[1];
         if (launchUrl && new URL(launchUrl).origin === origin) {
@@ -125,7 +127,7 @@ export async function runProfileSmoke(installed, options = {}) {
             const cookie = responseCookies(exchange);
             if (cookie) headers = { ...guardHeaders, cookie };
           }
-          if (headers) {
+          if (headers && (!hotUpgrade || logs.includes('HOT UPGRADE APPLIED'))) {
             const response = await fetch(`${origin}${routePath}/inventory`, { headers, signal: AbortSignal.timeout(2400) });
             if (response.ok) {
               const inventory = await response.json();
@@ -155,15 +157,40 @@ export async function runProfileSmoke(installed, options = {}) {
     mkdirSync(join(fixture, 'locale'));
     writeFileSync(join(fixture, 'package.json'), JSON.stringify({
       name: 'dsh-fixture-provider', version: '1.0.0', type: 'module',
-      exports: { '.': './index.js', './icon': './icon.svg', './locale/*.json': './locale/*.json' },
+      exports: { '.': './index.js', './upgrade': './upgrade.js', './icon': './icon.svg', './locale/*.json': './locale/*.json' },
       dsh: { bundle: { patch: './cordis.patch.yml' } },
     }));
     writeFileSync(join(fixture, 'locale', 'en.json'), JSON.stringify({ meta: { title: 'Fixture tools' } }));
     writeFileSync(join(fixture, 'locale', 'zh.json'), JSON.stringify({ meta: { title: '示例工具插件' } }));
     writeFileSync(join(fixture, 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#3656ce"/></svg>');
+    // This fixture must not inject tools: that service is replaced twice during the update.
+    writeFileSync(join(fixture, 'upgrade.js'), `
+export const inject = ['appReady', 'pluginManager', 'agents', 'agentPresets'];
+export function apply(ctx) {
+  const archive = process.env.FIXTURE_UPGRADE_ARCHIVE;
+  if (!archive || process.env.DSH_HOME !== ${JSON.stringify(taskHome)}) return;
+  ctx.appReady.onReady(() => setImmediate(async () => {
+    try {
+      const { pluginManager } = ctx;
+      const removed = await pluginManager.removeBundle('dsh-tool-exposure');
+      if (removed.application !== 'applied') throw new Error(JSON.stringify(removed));
+      const { agent } = await ctx.agents.create({ sessionId: 'during-upgrade', agentOptions: {} });
+      await ctx.agentPresets.mount(agent.ctx, 'standard');
+      const result = await pluginManager.installBundle(archive, { enabled: true });
+      if (result.application !== 'applied') throw new Error(JSON.stringify(result));
+      if (!ctx.get('tools')?.toolCatalog) throw new Error('tracking service missing');
+      console.log('HOT UPGRADE APPLIED');
+    } catch (error) {
+      console.error('HOT UPGRADE FAILED', error);
+    }
+  }));
+}
+`);
     writeFileSync(join(fixture, 'cordis.patch.yml'), `- insert:
     - id: fixture-provider
       name: dsh-fixture-provider
+    - id: fixture-upgrade
+      name: dsh-fixture-provider/upgrade
     - id: fixture-reviewer
       name: '@deepseek-ai/dsh-agent-preset'
       config:
@@ -376,9 +403,14 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
 
     if (options.upgradeArchive) {
       await stopHost();
-      await install(options.upgradeArchive);
-      await verifyInstalledArchive(profile, options.upgradeArchive);
       candidateActive = true;
+      const live = await startHost({ hotUpgrade: options.upgradeArchive });
+      await verifyInstalledArchive(profile, options.upgradeArchive);
+      assert.equal(live.inventory.configVersion, mcpSave.body.configVersion);
+      const active = await fetch(live.origin + routePath + '/effective?role=standard', { headers: live.headers });
+      assert.deepEqual((await active.json()).hidden, filtered.hidden);
+      console.log('PASS package upgrade: live removal, agent mount and reinstallation retain the saved policy');
+      await stopHost();
       const upgraded = await startHost();
       await verifyRouteAuthentication(upgraded);
       assert.deepEqual(upgraded.inventory.mcpServers, expectedMcpServers);

@@ -1,6 +1,6 @@
 {
   "name": "dsh-tool-exposure",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "DeepSeek Harness tool exposure by role: discover tools from actual registrations, group them by providing plugin, and keep official tools together. Hiding an MCP server also hides its system-prompt instructions and server listing. DSH 通用工具暴露管理：按实际注册插件自动分组，官方工具独立一组，按角色控制全局与预设继承工具；隐藏 MCP 服务器时同步裁剪其系统提示词说明。",
   "keywords": [
     "dsh",
