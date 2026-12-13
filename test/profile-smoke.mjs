@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer } from 'node:net';
+import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -37,15 +38,20 @@ async function verifyRouteAuthentication({ origin, launchUrl, headers }) {
   assert.ok(cookie, 'DSH issued an API peer cookie');
   const api = await fetch(`${origin}${routePath}/ping`, { headers: { ...guardHeaders, cookie } });
   assert.equal(api.status, 200, 'authenticated API peers can read diagnostics');
+  assert.equal((await api.json()).editable, false);
   for (const path of ['/save', '/reset', '/debug/apply']) {
-    const response = await fetch(`${origin}${routePath}${path}`, { method: 'POST', headers: { ...guardHeaders, cookie } });
-    assert.equal(response.status, 403, `only the authenticated browser peer can call ${path}`);
+    for (const credential of [cookie, cookie + '; dsh-desktop-session=' + 'A'.repeat(43)]) {
+      const response = await fetch(`${origin}${routePath}${path}`, { method: 'POST', headers: { ...guardHeaders, cookie: credential } });
+      assert.equal(response.status, 403, `API clients cannot call ${path}: ${await response.text()}`);
+    }
   }
   console.log('PASS profile: DSH authentication protects tool policy reads and browser-only changes');
 }
 
 async function verifyInstalledArchive(profile, archive) {
-  for (const file of ['package.json', 'index.js', 'registry.js']) {
+  const { stdout: files } = await run('tar', ['-tf', archive]);
+  for (const path of files.split(/\r?\n/).filter(path => /^package\/.+\.(js|json|yml)$/.test(path))) {
+    const file = path.slice('package/'.length);
     const { stdout } = await run('tar', ['-xOf', archive, `package/${file}`], { encoding: 'buffer' });
     assert.deepEqual(readFileSync(join(profile, 'node_modules', packageName, file)), stdout, `installed ${file} matches the candidate archive`);
   }
@@ -56,7 +62,7 @@ export async function runProfileSmoke(installed, options = {}) {
   let cliManifest;
   try { cliManifest = installed.resolve('@deepseek-ai/dsh/package.json'); }
   catch (error) {
-    if (error.code !== 'MODULE_NOT_FOUND' || options.packageSpec) throw error;
+    if (process.env.DSH_TEST_INSTALL_DIR || error.code !== 'MODULE_NOT_FOUND' || options.packageSpec) throw error;
     console.log('SKIP profile smoke: the DSH CLI is not installed with the runtime dependencies.');
     return;
   }
@@ -68,9 +74,19 @@ export async function runProfileSmoke(installed, options = {}) {
   const profile = join(taskHome, 'profiles', 'web');
   const fixture = join(taskHome, 'fixture-provider');
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: taskHome };
+  let desktopAuth;
+  if (!options.packageSpec && !options.onReady) {
+    try {
+      desktopAuth = pathToFileURL(installed.resolve('@deepseek-ai/dsh-host-authentication-desktop')).href;
+      env.FIXTURE_DESKTOP_SECRET = randomBytes(32).toString('base64url');
+    } catch (error) {
+      if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    }
+  }
   let child;
   let closed;
   let logs = '';
+  let candidateActive = !options.upgradeArchive;
 
   async function install(specifier) {
     await run(process.execPath, [cliBin, 'plugin', '--profile', 'web', 'add', specifier, '--ignore-scripts'], {
@@ -130,6 +146,7 @@ export async function runProfileSmoke(installed, options = {}) {
     const stopped = await Promise.race([closed.then(() => true), delay(5000, false)]);
     assert.ok(stopped, 'isolated DSH did not stop');
     child = undefined;
+    if (candidateActive) assert.ok(!logs.includes('duplicate prefix route "/plugins/dsh-tool-exposure"'), 'duplicate plugin route during reload');
   }
 
   try {
@@ -156,8 +173,10 @@ export async function runProfileSmoke(installed, options = {}) {
         order: 5
         plugins: []
 `);
-    writeFileSync(join(fixture, 'index.js'), `export const inject = ['tools'];
+    writeFileSync(join(fixture, 'index.js'), `${desktopAuth ? `import * as desktop from ${JSON.stringify(desktopAuth)};` : ''}
+export const inject = ['tools'];
 export function apply(ctx) {
+  ${desktopAuth ? 'ctx.plugin(desktop, { readSecret: () => process.env.FIXTURE_DESKTOP_SECRET });' : ''}
   ctx.tools.register({
     name: 'profile_probe_custom', description: 'Isolated registration fixture',
     parameters: { type: 'object', properties: {} },
@@ -240,6 +259,18 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(inventory.roles.find((role) => role.id === 'standard').name, undefined);
     assert.equal(inventory.roles.find((role) => role.id === 'review-assistant').name, '评审助手');
     assert.deepEqual(inventory.sources, []);
+    if (candidateActive) {
+      const response = await fetch(origin + routePath + '/inventory', {
+        headers: { ...headers, 'x-dsh-tool-exposure-catalog': 'refs-v1' },
+      });
+      const compact = await response.json();
+      assert.equal(compact.catalogFormat, 'refs-v1');
+      for (const role of inventory.roles) {
+        const rows = compact.roleTools[role.id] ?? compact.globalTools;
+        assert.deepEqual(rows.map(item => typeof item === 'number' ? compact.globalTools[item] : item), inventory.roleTools[role.id]);
+      }
+      console.log('PASS profile: compact inventory reconstructs every role. JSON bytes', Buffer.byteLength(JSON.stringify(inventory)), '->', Buffer.byteLength(JSON.stringify(compact)));
+    }
     const standard = inventory.roleTools.standard;
     assert.ok(standard?.length > 1, 'real standard preset tools are present');
     assert.ok(standard.some((tool) => tool.source === '@official' && tool.provider?.official));
@@ -278,10 +309,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       return;
     }
 
-    const save = async (draft) => {
+    const save = async (draft, credentials = headers) => {
       const response = await fetch(`${origin}${routePath}/save`, {
         method: 'POST',
-        headers: { ...headers, 'content-type': 'application/json' },
+        headers: { ...credentials, 'content-type': 'application/json' },
         body: JSON.stringify(draft),
       });
       return { status: response.status, body: await response.json() };
@@ -289,6 +320,26 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(inventory.editable, true);
     assert.match(inventory.configVersion, /^[a-f0-9]{64}$/);
     const originalDraft = { sources: {}, discovery: true, unlisted: 'open', roles: {} };
+    if (desktopAuth) {
+      const desktop = { ...guardHeaders, cookie: 'dsh-desktop-session=' + env.FIXTURE_DESKTOP_SECRET, origin };
+      const scan = async () => (await fetch(`${origin}${routePath}/inventory`, { headers: desktop })).json();
+      assert.equal((await scan()).editable, true, 'Desktop owner can edit');
+      const draft = { ...originalDraft, configVersion: inventory.configVersion,
+        roles: { standard: { mode: 'open', groups: { '@plugin/removed': 'off' }, tools: {} } } };
+      const crossSite = await fetch(`${origin}${routePath}/save`, {
+        method: 'POST', headers: { ...desktop, origin: 'https://other.example' }, body: JSON.stringify(draft),
+      });
+      assert.equal(crossSite.status, 403);
+      const saved = await save(draft, desktop);
+      assert.equal(saved.body.saved, true, JSON.stringify(saved));
+      const rescanned = await scan();
+      assert.equal(rescanned.configVersion, saved.body.configVersion);
+      assert.deepEqual(rescanned.roles.find(role => role.id === 'standard').groups, draft.roles.standard.groups);
+      const clean = await save({ ...originalDraft, configVersion: rescanned.configVersion }, desktop);
+      assert.equal(clean.body.saved, true, JSON.stringify(clean));
+      assert.equal((await scan()).configVersion, inventory.configVersion);
+      console.log('PASS profile: real Desktop credential saves, rescans and removes a stale rule');
+    }
     const drafts = [
       { ...originalDraft, roles: { standard: { mode: 'open', groups: { '@mcp/fixture__docs': 'off' }, tools: {} } } },
       { ...originalDraft, unlisted: 'closed' },
@@ -327,6 +378,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       await stopHost();
       await install(options.upgradeArchive);
       await verifyInstalledArchive(profile, options.upgradeArchive);
+      candidateActive = true;
       const upgraded = await startHost();
       await verifyRouteAuthentication(upgraded);
       assert.deepEqual(upgraded.inventory.mcpServers, expectedMcpServers);
@@ -338,10 +390,48 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       assert.deepEqual(effective.visible, filtered.visible);
       assert.deepEqual(effective.servers, expectedPromptVisibility);
       console.log('PASS package upgrade: DSH boots the candidate archive and retains the saved policy');
+      if (options.rollbackArchive) {
+        await stopHost();
+        candidateActive = false;
+        await install(options.rollbackArchive);
+        await verifyInstalledArchive(profile, options.rollbackArchive);
+        const restored = await startHost();
+        assert.equal(restored.inventory.configVersion, mcpSave.body.configVersion);
+        const after = await fetch(restored.origin + routePath + '/effective?role=standard', { headers: restored.headers });
+        assert.deepEqual(await after.json(), effective);
+        console.log('PASS package rollback: previous archive restored with identical effective rules');
+      }
     } else {
       assert.deepEqual(filtered.servers, expectedPromptVisibility);
       console.log('PASS profile: the saved server policy also reports per-server prompt visibility');
       if (options.packageSpec) console.log('PASS package install: a fresh DSH profile boots the candidate archive');
+    }
+    if (!options.packageSpec) {
+      // Reproduce a provider being removed while exposure cannot observe
+      // disposal events. Restore it later without changing the saved policy.
+      const groups = { [custom.source]: 'off' };
+      const saved = await save({ ...originalDraft, configVersion: mcpSave.body.configVersion,
+        roles: { standard: { mode: 'open', groups, tools: {} } } });
+      assert.equal(saved.body.saved, true);
+      await stopHost();
+      const original = readFileSync(manifestPath, 'utf8');
+      const detached = JSON.parse(original);
+      detached.dsh.profile.bundles = detached.dsh.profile.bundles.filter(id => id !== 'dsh-fixture-provider');
+      delete detached.dependencies['dsh-fixture-provider'];
+      writeFileSync(manifestPath, JSON.stringify(detached));
+      const offline = await startHost();
+      const role = offline.inventory.roles.find(row => row.id === 'standard');
+      assert.equal(role.catalogComplete, true);
+      assert.equal(offline.inventory.roleTools.standard.some(tool => tool.name === custom.name), false);
+      assert.deepEqual(role.groups, groups);
+      assert.equal(offline.inventory.configVersion, saved.body.configVersion);
+      assert.deepEqual(offline.inventory.diagnostics, []);
+      await stopHost();
+      writeFileSync(manifestPath, original);
+      const returned = await startHost();
+      const effective = await fetch(`${returned.origin}${routePath}/effective?role=standard`, { headers: returned.headers });
+      assert.deepEqual((await effective.json()).hidden, [custom.name]);
+      console.log('PASS profile: offline provider removal refreshes the catalog and reinstallation restores its rule');
     }
   } finally {
     await stopHost();

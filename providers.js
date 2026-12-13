@@ -1,7 +1,6 @@
+import { MCP_SERVER_NAME } from './policy.js';
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client';
 const MCP_MANAGER = '@deepseek-ai/dsh-mcp-manager';
-/** Server names DSH accepts for MCP clients; reused for prompt-section names. */
-export const MCP_SERVER_NAME = /^[A-Za-z0-9_-]{1,32}$/;
 
 /** Identify a tool's registering plugin from its Cordis Loader context. */
 export function providerFromContext(ctx, scope, toolName) {
@@ -25,16 +24,4 @@ export function providerFromContext(ctx, scope, toolName) {
     }
   }
   return provider;
-}
-
-/** Stable automatic group identities are independent of tool names and registration order. */
-export function providerGroup(provider) {
-  if (provider === null || provider === undefined || typeof provider.plugin !== 'string' || provider.plugin === '') {
-    return { id: '@unknown', label: 'Unknown provider', kind: 'unknown' };
-  }
-  if (typeof provider.mcpServer === 'string' && MCP_SERVER_NAME.test(provider.mcpServer)) {
-    return { id: `@mcp/${provider.mcpServer}`, label: provider.mcpServer, kind: 'mcp' };
-  }
-  if (provider.official === true) return { id: '@official', label: 'Official tools', kind: 'official' };
-  return { id: `@plugin/${provider.plugin}`, label: provider.plugin, kind: 'plugin' };
 }

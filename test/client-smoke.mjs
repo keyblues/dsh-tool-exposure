@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { __test as Host } from '../index.js';
+import * as Host from './host-api.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CLIENT = join(HERE, '..', 'client.js');
 const source = readFileSync(CLIENT, 'utf8');
@@ -629,7 +629,7 @@ async function automaticInventory(catalogs, config = Host.normalizeConfig({})) {
     tools: { toolCatalog: () => [], presetToolCatalog: async (_presets, id) => catalogs[id] },
     get(name) {
       if (name === 'agentPresets') return presets;
-      if (name === 'configEditor') return { edit() {} };
+      if (name === 'configEditor') return { edit() {}, entries: () => [{ options: { id: Host.ROW_ID } }] };
       return undefined;
     },
   }, config);
@@ -658,6 +658,16 @@ check('automatic: one official group, distinct actual plugins, and an honest unk
   if (!namedSwitch('按提供插件自动分组').props['aria-checked']) throw new Error('automatic discovery should be on');
   if (!texts().some((text) => text.includes('可见 5/5'))) throw new Error('reviewer count wrong');
   if (!texts().some((text) => text.includes('可见 1/1'))) throw new Error('other role count wrong');
+});
+for (let i = 0; i < 2; i += 1) {
+  click(namedSwitch('官方工具 ·'));
+  renderOnce();
+}
+check('automatic: toggling an inherited group twice keeps global inheritance and a clean draft', () => {
+  const resetRole = nodesBy(node => node.type === 'button' && node.children.includes('恢复全局默认'))[0];
+  if (!currentSaveButton().props.disabled || !resetRole?.props.disabled) {
+    throw new Error('round trip unexpectedly pinned this role');
+  }
 });
 click(nodesBy((node) => hasClass(node, 'tx-groupMain'))[0]);
 renderOnce();
@@ -779,7 +789,7 @@ const displayInventory = await Host.buildInventory({
   ] },
   get(name) {
     if (name === 'agentPresets') return { list: async () => displayRoster };
-    if (name === 'configEditor') return { edit() {} };
+    if (name === 'configEditor') return { edit() {}, entries: () => [{ options: { id: Host.ROW_ID } }] };
   },
 }, Host.normalizeConfig({}));
 await mountInventory(displayInventory);
@@ -930,8 +940,8 @@ check('navigation: returning to the conversation and reopening keeps the draft a
   if (queryInput().props.value !== 'read') throw new Error('search was not restored');
   if (!texts().includes('有未保存的修改')) throw new Error('unsaved draft was lost');
   if (namedSwitch('官方工具 ·').props['aria-checked'] !== false) throw new Error('group policy was lost');
-  if (fetchCalls.filter((call) => String(call.url).endsWith('/inventory')).length !== readsBeforeReturn) {
-    throw new Error('reopening replaced the unsaved draft with an inventory fetch');
+  if (fetchCalls.filter((call) => String(call.url).endsWith('/inventory')).length !== readsBeforeReturn + 1) {
+    throw new Error('reopening should refresh registrations once while keeping the draft');
   }
 });
 
@@ -1068,6 +1078,86 @@ check('feedback: dismissing an error keeps the draft available', () => {
 saveResult = null;
 componentProps.memory.snapshot = null;
 componentProps.memory.awaitingSnapshot = null;
+const dormantConfig = Host.normalizeConfig({
+  roles: {
+    reviewer: { groups: { '@plugin/@vendor/notes': 'off', '@plugin/@vendor/calendar': 'off' }, tools: { same_prefix_a: 'on' } },
+    researcher: { groups: { '@plugin/@vendor/notes': 'off' } },
+    removedPreset: { groups: { '@plugin/@vendor/notes': 'off' } },
+  },
+});
+const buttonWith = (label) => nodesBy(node => node.type === 'button' && node.children.includes(label))[0];
+const unmatched = () => nodesBy(node => hasClass(node, 'tx-inactiveRow'));
+const withoutNotes = Object.fromEntries(Object.entries(automaticCatalogs).map(([id, catalog]) =>
+  [id, catalog.filter(tool => tool.provider?.plugin !== '@vendor/notes')]));
+const allRegistered = await automaticInventory({
+  ...automaticCatalogs,
+  reviewer: [...automaticCatalogs.reviewer, { name: 'notes_write', provider: { plugin: '@vendor/notes' } }],
+}, dormantConfig);
+const removed = await automaticInventory(withoutNotes, dormantConfig);
+await mountInventory(removed);
+check('recovery: missing tools on startup retain their rules without stale warnings or implicit edits', () => {
+  if (removed.diagnostics.some(item => item.text.includes('@vendor/notes'))) throw new Error('stale diagnostics');
+  if (unmatched().length !== 3 || !currentSaveButton().props.disabled) throw new Error('unmatched rules should be clean');
+  if (groupNames().includes('@vendor/notes')) throw new Error('removed group remains active');
+});
+click(namedSwitch('官方工具 ·'));
+renderOnce();
+currentInventory = allRegistered;
+windowListeners.get('focus')();
+await settle();
+check('recovery: focus rediscovers reinstalled tools and restores hidden rules without losing edits', () => {
+  if (unmatched().length || namedSwitch('@vendor/notes ·')?.props['data-mixed'] !== 'true') throw new Error('restored group or tool exception lost');
+  if (namedSwitch('官方工具 ·').props['aria-checked'] !== false || currentSaveButton().props.disabled) throw new Error('draft lost');
+});
+currentInventory = removed;
+let confirmations = 0;
+window.confirm = () => { confirmations += 1; return false; };
+click(buttonWith('重新扫描'));
+await settle();
+check('recovery: rescan updates every role while preserving the draft', () => {
+  if (confirmations || unmatched().length !== 3 || groupNames().includes('@vendor/notes')) throw new Error('rescan ignored uninstall');
+  if (!texts().includes('工具清单已更新，未保存的修改已保留。')) throw new Error('missing rescan feedback');
+});
+currentInventory = { ...allRegistered, configVersion: 'a'.repeat(64) };
+click(buttonWith('重新扫描'));
+await settle();
+check('recovery: cancelling a conflicting rescan keeps the old revision and edits', () => {
+  if (confirmations !== 1 || componentProps.memory.snapshot.configVersion !== removed.configVersion) throw new Error('wrong conflict handling');
+  if (unmatched().length !== 3 || namedSwitch('官方工具 ·').props['aria-checked'] !== false) throw new Error('draft overwritten');
+});
+window.confirm = () => true;
+currentInventory = removed;
+click(buttonWith('移除规则'));
+renderOnce();
+check('recovery: removing one rule leaves other roles and tool overrides intact', () => {
+  if (unmatched().length !== 2) throw new Error('wrong number of rules');
+});
+click(buttonWith('放弃修改'));
+renderOnce();
+check('recovery: discard restores dormant rules', () => {
+  if (unmatched().length !== 3 || !currentSaveButton().props.disabled) throw new Error('cleanup was irreversible');
+});
+click(buttonWith('从草稿移除全部未匹配规则'));
+renderOnce();
+click(currentSaveButton());
+await settle();
+check('recovery: saving cleanup preserves active and orphan preset rules', () => {
+  const { reviewer, researcher, removedPreset } = lastSavedDraft().roles;
+  if (unmatched().length || Object.keys(researcher.groups).length || Object.keys(reviewer.tools).length) throw new Error('cleanup incomplete');
+  if (reviewer.groups['@plugin/@vendor/calendar'] !== 'off' || reviewer.groups['@plugin/@vendor/notes']) throw new Error('wrong group cleanup');
+  if (removedPreset.groups['@plugin/@vendor/notes'] !== 'off') throw new Error('unloaded preset was modified');
+});
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory({ ...removed, roles: removed.roles.map(role => ({ ...role, catalogComplete: false })) });
+check('recovery: incomplete catalogs do not offer cleanup', () => {
+  if (unmatched().length) throw new Error('fallback catalog mistaken for an uninstall');
+});
+await mountInventory({ ...removed, editable: false, readonlyReason: 'interactive_required' });
+check('recovery: API-only clients see a sign-in hint and cannot edit', () => {
+  if (!texts().some(item => item.includes('登录 DSH 网页端')) || !buttonWith('移除规则').props.disabled) throw new Error('missing read-only state');
+});
+componentProps.memory.snapshot = null;
 const mcpBridge = { plugin: '@deepseek-ai/dsh-mcp-client', official: true };
 const mcpCatalog = [
   { name: 'read', provider: { plugin: '@deepseek-ai/dsh-tool-files', official: true } },
@@ -1089,6 +1179,7 @@ renderOnce();
 click(currentSaveButton());
 await settle();
 check('global MCP: saving one server switch only affects tools in that group', () => {
+  if (!texts().includes('MCP 服务器 · 提示词已隐藏') || !texts().includes('MCP 服务器 · 提示词已开启')) throw new Error('prompt state missing');
   const body = lastSavedDraft();
   if (body.roles.reviewer.groups['@mcp/ida'] !== 'off' || body.roles.reviewer.groups['@mcp/notes'] !== undefined) {
     throw new Error('wrong server group overrides');

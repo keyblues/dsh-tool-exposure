@@ -8,7 +8,9 @@
 
 ## 安装
 
-适用于使用官方 `dsh-base` 的 DSH。插件 1.2.0 起支持 DSH 0.3.0-rc.1 及后续 0.3.x 版本，继续兼容 0.2.2-alpha.3 起的 0.2.x 版本。使用 Node.js 运行 DSH 时，需要 Node.js 24.9 或更高版本。
+适用于使用官方 `dsh-base` 的 DSH。插件 1.2.0 起支持 DSH 0.3.0-rc.1 及后续 0.3.x 版本，继续兼容 0.2.2-alpha.3 起的 0.2.x 版本。插件最低要求 Node.js 24.9，运行 DSH 还须满足对应宿主的 Node.js 版本要求。
+
+在本地验证 1.3.0 时，请使用本仓库构建的归档。npm 安装命令获取的是远端已发布版本。[查看本地安装、验证和回滚步骤](docs/redesign.md)
 
 ### 在 DSH 界面从 npm 安装（推荐）
 
@@ -55,8 +57,10 @@ https://github.com/keyblues/dsh-tool-exposure
 
 1. **选择角色。** 根据名称或预设 ID 找到要编辑的角色，例如「标准模式」。
 2. **选默认规则。** 「默认开放」适合隐藏少量工具。「白名单」适合只开放选中的工具。
-3. **调整组和工具。** 关闭某个 MCP 服务器组可隐藏它提供的全部工具和系统提示词里的说明；组内工具被逐个全部关闭时说明同样隐藏。展开组后，可以单独开启需要保留的工具。
+3. **调整组和工具。** 关闭某个 MCP 服务器组可隐藏它提供的全部工具和系统提示词里的说明；组内工具被逐个全部关闭时说明同样隐藏。展开组后，可以单独开启需要保留的工具。MCP 组名下方会单独显示提示词状态，关闭组后单独放行工具不会重新打开服务器说明。
 4. **核对并保存。** 展开「最终可见工具」查看草稿结果。保存后用同一个角色新建会话，新会话会采用这套规则。
+
+DSH 升级期间卸载过其他插件时，重新打开页面或点击「重新扫描」即可更新清单。展开「暂未匹配的规则」可移除旧规则并保存。如果插件只是暂时停用，可以保留这些规则，工具恢复后会继续生效。[查看扫描与恢复说明](docs/usage.md#草稿和扫描)
 
 ![工具暴露实拍，左侧是角色列表，右侧是官方工具组、两个独立 MCP 服务器组和示例插件组](docs/images/tool-exposure.png)
 
@@ -77,6 +81,7 @@ DSH 会把 MCP 服务器名单与每个服务器的 instructions 直接写进系
 
 - 查找工具、处理草稿与升级插件。[使用指南](docs/usage.md)
 - 查看分组顺序、角色规则及 YAML 示例。[配置参考](docs/configuration.md)
+- 查看架构决策、兼容性、测量数据和回滚方法。[1.3.0 设计与验证](docs/redesign.md)
 - 了解本地调试、测试和发布流程。[开发指南](docs/development.md)
 
 Tool Exposure manages which inherited tools each DeepSeek Harness agent preset can see, and hides the matching MCP server prompt text along with the tools. Saved policies apply to new sessions.

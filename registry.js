@@ -78,11 +78,11 @@ export default class ToolExposureRegistry extends StepTools {
   }
 
   /** Read inherited registrations before restrictions; an agent's own tools stay exempt. */
-  toolCatalog(scope) {
+  toolCatalog(scope, captured) {
     const records = new Map();
     for (const layer of [undefined, ...scopeChainOf(scope).slice(1).reverse()]) {
       for (const { source, provider } of this.exposureIncludes.get(layer) || []) {
-        for (const definition of source.getAll()) records.set(definition.name, { definition, provider });
+        for (const definition of captured?.get(source) ?? source.getAll()) records.set(definition.name, { definition, provider });
       }
       for (const [name, record] of this.exposureRecords.get(layer) || []) records.set(name, record);
     }
@@ -94,8 +94,8 @@ export default class ToolExposureRegistry extends StepTools {
   }
 
   /** Read the exact preset revision inherited by a live agent. */
-  agentToolCatalog(agent) {
-    return this.toolCatalog(scopeOf(agent.ctx));
+  agentToolCatalog(agent, captured) {
+    return this.toolCatalog(scopeOf(agent.ctx), captured);
   }
 
   /** Preset rebinding can change this chain without a new tool registration. */

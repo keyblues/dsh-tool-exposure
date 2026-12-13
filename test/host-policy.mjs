@@ -12,7 +12,7 @@ import fs, { mkdtempSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { __test as T } from '../index.js';
+import * as T from './host-api.mjs';
 import { sessionPolicyPath } from '../session-policy.js';
 import { removeTestHome } from './isolated-profile.mjs';
 
@@ -269,7 +269,7 @@ async function inventoryFixture() {
     tools,
     get(name) {
       if (name === 'agentPresets') return { list: async () => [{ id: 'known', name: 'Known' }] };
-      if (name === 'configEditor') return { edit() {}, entries: () => [] };
+      if (name === 'configEditor') return { edit() {}, entries: () => [{ options: { id: T.ROW_ID, name: 'dsh-tool-exposure' } }] };
       return undefined;
     },
   };
@@ -674,23 +674,23 @@ check('mountRoutes: re-registers when the webServer instance changes', () => {
   });
   const first = makeServer('first');
   const second = makeServer('second');
-  let current = first;
-  let injectCb = null;
-  const ctx = {
-    get: (name) => (name === 'webServer' ? current : undefined),
-    effect: (fn) => fn(),
-    inject: (services, cb) => {
-      injectCb = cb;
-      return () => {};
-    },
+  const mount = (webServer) => {
+    let release;
+    injectCb({ webServer, effect: fn => { release = fn(); } });
+    return release;
   };
-  T.mountRoutes(ctx, T.normalizeConfig({ sources: {}, roles: {} }));
+  let injectCb;
+  const ctx = { inject: (_, callback) => { injectCb = callback; } };
+  T.mountRoutes(ctx, T.normalizeConfig({}));
+  eq(first.routes.length, 0, 'wait for web service injection');
+  const detach = mount(first);
   eq(first.routes.length, 1, 'first server registered');
-  current = second;
-  injectCb(ctx);
+  detach();
+  eq(first.routes.length, 0, 'old server released');
+  const stop = mount(second);
   eq(second.routes.length, 1, 'second server registered after replacement');
-  injectCb(ctx);
-  eq(second.routes.length, 1, 'no duplicate registration');
+  stop();
+  eq(second.routes.length, 0, 'no stale handler');
 });
 
 check('globalToolNames: reserved PTC transport run_code is never managed', () => {
@@ -745,10 +745,10 @@ check('buildInventory: roles, orphanRoles, diagnostics, managed/ungrouped', () =
   ok(inventory.orphanRoles['bad\u0007id'] === undefined, 'invalid orphan id must not round-trip');
   ok(inventory.diagnostics.some((item) => item.text.includes('ghost')), 'orphan diagnostic');
   ok(
-    inventory.diagnostics.some((item) => item.text.includes('bad') && item.text.includes('丢弃')),
-    'invalid orphan diagnostic mentions the drop',
+    inventory.diagnostics.some((item) => item.text.includes('bad') && item.text.includes('保留')),
+    'invalid orphan diagnostic explains preservation',
   );
-  ok(inventory.diagnostics.some((item) => item.text.includes('dead_tool')), 'unmanaged tool diagnostic');
+  ok(!inventory.diagnostics.some((item) => item.text.includes('dead_tool')), 'do not compare a removed preset against the global catalog');
   eq(inventory.managed, 2, 'managed count');
   eq(inventory.ungrouped, ['read'], 'ungrouped');
   eq(inventory.editable, true, 'editable');
@@ -790,13 +790,13 @@ check('buildInventory: registry read failure surfaces an error diagnostic', () =
   eq(brokenInventory.managed, 0, 'managed empty');
 });
 
-const secondModule = await import(new URL('../index.js', import.meta.url).href + `?instance=${Date.now()}`);
+const secondModule = await import(new URL('../host/agents.js', import.meta.url).href + `?instance=${Date.now()}`);
 check('agent state is shared across module instances (lift works after reload)', () => {
   const agent = makeAgent('expert');
   const ctx = makePluginCtx([agent]);
   T.applyAgentPolicy(ctx, agent, APPLY_CONFIG);
   eq(agent.ctx.restrictions.length, 1, 'instance A applied');
-  eq(secondModule.__test.liftAllRestrictions(ctx), 1, 'instance B can lift');
+  eq(secondModule.liftAllRestrictions(ctx), 1, 'instance B can lift');
   eq(agent.ctx.restrictions.length, 0, 'restriction lifted');
 });
 
@@ -1037,6 +1037,11 @@ const missingEntry = await callRoute(
   missingEntryHandler,
   fakeRequest('POST', '/plugins/dsh-tool-exposure/save', { ...guard, origin: 'http://127.0.0.1:1130' }, validBody),
 );
+const missingEntryInventory = await callRoute(missingEntryHandler, fakeRequest('GET', T.ROUTE_PREFIX + '/inventory', guard));
+check('route: missing configuration row is read-only before the first edit', () => {
+  eq(missingEntryInventory.payload.editable, false);
+  eq(missingEntryInventory.payload.readonlyReason, 'missing_entry');
+});
 const editFailHandler = T.createRouteHandler(
   routeCtx({ entries: () => [{ options: { id: 'tool-exposure' } }], edit: async () => { throw new Error('boom'); } }, []),
   ROUTE_CONFIG,
@@ -1378,6 +1383,70 @@ check('buildEffective: 报告每个 MCP 服务器的提示词可见性', () => {
     { name: 'ida', visible: false },
     { name: 'yakit', visible: true },
   ], 'per-server prompt visibility');
+});
+
+check('writes reject malformed rules without broadening a policy', () => {
+  const draft = { discovery: true, sources: {}, roles: {} };
+  for (const patch of [
+    { unlisted: 'typo' }, { roles: { expert: { mode: 'typo' } } },
+    { roles: { expert: { groups: [] } } }, { roles: { expert: { tools: { lookup: false } } } },
+    { sources: { notes: { match: ['ok', null] } } },
+  ]) assert.ok(T.normalizeDraft({ ...draft, ...patch }).errors.length);
+  const id = '自定义预设'.repeat(16);
+  assert.deepEqual(T.normalizeDraft({ ...draft, roles: { [id]: { mode: 'allow' } } }).errors, []);
+});
+
+check('a role lookup failure retains the last policy and aborts resolution', () => {
+  const agent = makeAgent('standard');
+  T.applyAgentPolicy(makePluginCtx([agent]), agent, APPLY_CONFIG);
+  const broken = { get: () => ({ composedPreset() { throw new Error('preset unavailable'); } }) };
+  assert.throws(() => T.applyAgentPolicy(broken, agent, APPLY_CONFIG), /preset unavailable/);
+  assert.deepEqual(agent.ctx.restrictions, [{ deny: ['hdc_shell'] }]);
+});
+
+check('a late profile restores the original snapshot and rejects corrupt nested rules', () => {
+  const prefix = 'dsh-tool-exposure-late-';
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  try {
+    const session = { id: 'delayed', header: { createdAt: 5 } };
+    const create = () => Object.assign(makeAgent('standard'), { session });
+    const old = create();
+    T.applyAgentPolicy(makeProfileCtx([old], dir), old, APPLY_CONFIG);
+    const resumed = create();
+    const current = T.normalizeConfig({});
+    T.applyAgentPolicy(makePluginCtx([resumed]), resumed, current);
+    T.applyAgentPolicy(makeProfileCtx([resumed], dir), resumed, current);
+    assert.deepEqual(resumed.ctx.restrictions, [{ deny: ['hdc_shell'] }]);
+    const invalid = { ...APPLY_CONFIG, roles: { standard: { mode: 'oops', tools: {}, groups: {} } } };
+    writeFileSync(sessionPolicyPath(dir, session), JSON.stringify({ version: 1, config: invalid }));
+    assert.throws(() => T.applyAgentPolicy(makeProfileCtx([], dir), create(), current), /Invalid saved/);
+  } finally {
+    removeTestHome(dir, prefix);
+  }
+});
+
+check('unknown list format and failing PTC admission do not reveal hidden servers', () => {
+  const view = makeView({ servers: [['ida', false]] });
+  const assembly = { sections: [
+    { name: 'mcp-resource-servers', text: 'New format [ida]' },
+    { name: 'mcp:ida:tools', text: 'ida' },
+    { name: 'other', text: 'keep' },
+  ] };
+  const step = { get declarations() { throw new Error('step unavailable'); } };
+  assert.deepEqual(T.filterMcpPresentation(assembly, view, { toolStep: step }).sections, [assembly.sections[2]]);
+});
+
+const degraded = await T.buildInventory({
+  tools: { toolCatalog: () => [], presetToolCatalog: () => [{ name: 'run_code' }] },
+  get(key) {
+    if (key === 'agentPresets') return { list: () => [{ id: 'r' }] };
+    if (key === 'mcpManager') return { list() { throw new Error('offline'); } };
+  },
+}, T.normalizeConfig({}));
+check('a partial MCP scan never enables cleanup or exposes the reserved transport', () => {
+  assert.equal(degraded.roles[0].catalogComplete, false);
+  assert.deepEqual(degraded.roleTools.r, []);
+  assert.ok(degraded.diagnostics.length);
 });
 
 /* ------------------------------- result -------------------------------- */

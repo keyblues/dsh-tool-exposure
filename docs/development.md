@@ -12,7 +12,12 @@
 | --- | --- |
 | [cordis.patch.yml](../cordis.patch.yml) | 加载来源记录服务和工具暴露策略。组合包使用继承官方实现的工具服务承接注册。 |
 | [registry.js](../registry.js)、[providers.js](../providers.js) | 记录 Cordis Loader 注册上下文，读取全局和预设的继承目录，识别官方、插件与全局 MCP 来源。 |
-| [index.js](../index.js) | 生成角色工具清单，通过 DSH 的 `tools.restrict()` 应用可见性规则，注册作用域 `system-prompt/assemble` 监听器裁剪 MCP 提示词，并提供读写配置与诊断路由。 |
+| [index.js](../index.js)、[services.js](../host/services.js) | Cordis 入口和宿主服务访问。 |
+| [policy.js](../policy.js) | 页面和宿主共用的通配符、来源归属、规则优先级与 MCP 提示词决策。 |
+| [catalog.js](../host/catalog.js) | 扫描宿主与各预设，构建清单、诊断和指定角色的生效结果。 |
+| [config.js](../host/config.js)、[http.js](../host/http.js) | 兼容读取、提交校验、配置版本、鉴权与 Web 路由生命周期。 |
+| [agents.js](../host/agents.js)、[session-policy.js](../session-policy.js) | 按会话恢复规则，安装和释放限制，持久化会话快照和解除状态。 |
+| [prompts.js](../host/prompts.js) | 记录组装时的提示词来源，结合当轮准入工具裁剪 MCP 说明与名单。 |
 | [client.js](../client.js) | 在 `sidebar.panellist` 和 `main` 注册入口与页面，管理草稿、筛选、保存和重新扫描。 |
 | [icon.svg](../icon.svg)、[locale](../locale/) | 插件主图标及 DSH 读取的中英文名称与说明。 |
 
@@ -22,17 +27,20 @@ DSH 0.2 在 `resolve()` 生成工具集前应用策略。DSH 0.3 在 `ToolStep.c
 
 会话创建时通过 `agent.ctx` 注册作用域监听器，处理该会话及其子代理的系统提示词组装事件。资源名单 `mcp-resource-servers` 依据服务器组规则和当轮可用的共享资源工具裁剪。全局注册的服务器说明 `mcp:<server>` 还会核对该服务器当轮可用的专用工具。预设提供同名说明时，以该段实际的注册作用域为准。`/reset` 同时解除工具限制和监听器，并记录会话的解除状态。
 
-保存通过配置版本校验串行写入，同时编辑时较早读取的版本会收到冲突提示。
+页面提交时携带配置版本。宿主在配置编辑器的写锁内校验，冲突返回 409，重复提交相同结果视为成功。旧版无版本请求仍兼容，没有并发冲突保护。页面请求清单时带 `x-dsh-tool-exposure-catalog: refs-v1`，角色工具中的整数是 `globalTools` 下标，缺少对应角色键表示目录与全局相同，空数组表示该角色目录为空。未带该头时仍返回完整清单。
 
 ## 运行检查
 
 ```sh
 npm install
+npm run build
 npm test
 npm pack --dry-run
 ```
 
-`npm test` 检查宿主策略、静态约定、客户端交互、真实注册服务和系统提示词组装。`dsh headless` 用例捕获发给模拟模型的请求，验证默认开放、白名单关闭，以及新进程用另一份配置恢复原会话。Windows 可复用默认位置安装的 DSH 桌面版。可用 `DSH_NODE_EXECUTABLE` 指定桌面程序，并用 `DSH_TEST_INSTALL_DIR` 指定受测的 DSH 包目录。能找到 DSH CLI 时，集成检查还会启动独立配置档案，验证实际注册和保存过程。缺少对应运行依赖的检查会输出 `SKIP`。
+客户端由 DSH 以单个脚本直接加载。编辑 `policy.js` 后运行 `npm run build`，它仅替换 `client.js` 内两条生成标记之间的内容。请将两份文件一起提交，确保 Git 直接安装可用。构建无需下载依赖。测试和常规打包会拒绝未同步的脚本。
+
+`npm test` 检查宿主策略、静态约定、客户端交互、真实注册服务和系统提示词组装。`dsh headless` 用例捕获发给模拟模型的请求，验证默认开放、白名单关闭，以及新进程用另一份配置恢复原会话。Windows 可复用默认位置安装的 DSH 桌面版。可用 `DSH_NODE_EXECUTABLE` 指定桌面程序，并用 `DSH_TEST_INSTALL_DIR` 指定受测的 DSH 包目录。能找到 DSH CLI 时，集成检查还会启动独立配置档案，验证实际注册和保存过程。未指定宿主目录时，缺少运行依赖的检查会输出 `SKIP`。设置了 `DSH_TEST_INSTALL_DIR` 时，缺少必需的 CLI、工具或提示词模块会使测试失败。完整命令见[设计与验证](redesign.md)。
 
 使用下面的命令启动独立 DSH Web 预览。终端会输出本机访问地址和 `stopFile` 路径。预览默认运行 30 分钟，可用 `DSH_PREVIEW_MINUTES` 在 1 到 120 分钟内设置时长，或创建 `stopFile` 提前结束。
 
@@ -46,7 +54,7 @@ README 的功能截图使用独立配置中的示例角色、插件和 MCP 服�
 
 更新 `package.json` 的版本并推送后，等对应提交的 Actions 检查通过，再在 GitHub 发布 Release。标签使用 `v` 加完整版本号，例如 `v1.0.2`。
 
-PR 和 `main` 的推送会打包候选 `.tgz`，用独立 DSH profile 验证全新安装、启动和从 `1.0.2` 带着已保存规则升级。发布 Release 时，Actions 再检查标签对应的提交，并通过 npm Trusted Publishing 发布已验证的同一份 `.tgz`。稳定版使用 `latest`，预发行版使用 `next`。
+CI 在 DSH `0.2.2-rc.5` 和 `0.3.0-rc.1` 的独立 profile 中验证全新安装和保留规则升级，分别从 `1.0.2`、`1.2.0` 升级。0.3 集成测试还在临时宿主中加载官方桌面认证模块，用随机测试凭据验证保存、回读和清理。发布 Release 时，Actions 等两组验证通过，再通过 npm Trusted Publishing 发布 0.3 任务验证过的 `.tgz`。稳定版使用 `latest`，预发行版使用 `next`。
 
 该包通过 `keyblues/dsh-tool-exposure` 仓库中的 `publish-npm.yml` 使用 Trusted Publishing。[npm 配置说明](https://docs.npmjs.com/trusted-publishers/)
 

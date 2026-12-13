@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,13 @@ const project = fileURLToPath(new URL('../', import.meta.url));
 const runtime = resolve(process.env.DSH_TEST_INSTALL_DIR ?? project);
 const installed = createRequire(join(runtime, 'package.json'));
 const candidate = resolve(archive);
+const version = JSON.parse(readFileSync(installed.resolve('@deepseek-ai/dsh/package.json'), 'utf8')).version;
+const previous = version.startsWith('0.2.') ? '1.0.2' : '1.2.0';
 
-await runProfileSmoke(installed, { packageSpec: candidate });
-await runProfileSmoke(installed, { packageSpec: 'dsh-tool-exposure@1.0.2', upgradeArchive: candidate });
+if (process.argv[3]) {
+  const rollbackArchive = resolve(process.argv[3]);
+  await runProfileSmoke(installed, { packageSpec: rollbackArchive, upgradeArchive: candidate, rollbackArchive });
+} else {
+  await runProfileSmoke(installed, { packageSpec: candidate });
+  await runProfileSmoke(installed, { packageSpec: `dsh-tool-exposure@${previous}`, upgradeArchive: candidate });
+}
