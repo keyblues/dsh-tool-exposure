@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer } from 'node:net';
+import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -37,9 +38,12 @@ async function verifyRouteAuthentication({ origin, launchUrl, headers }) {
   assert.ok(cookie, 'DSH issued an API peer cookie');
   const api = await fetch(`${origin}${routePath}/ping`, { headers: { ...guardHeaders, cookie } });
   assert.equal(api.status, 200, 'authenticated API peers can read diagnostics');
+  assert.equal((await api.json()).editable, false);
   for (const path of ['/save', '/reset', '/debug/apply']) {
-    const response = await fetch(`${origin}${routePath}${path}`, { method: 'POST', headers: { ...guardHeaders, cookie } });
-    assert.equal(response.status, 403, `only the authenticated browser peer can call ${path}`);
+    for (const credential of [cookie, cookie + '; dsh-desktop-session=' + 'A'.repeat(43)]) {
+      const response = await fetch(`${origin}${routePath}${path}`, { method: 'POST', headers: { ...guardHeaders, cookie: credential } });
+      assert.equal(response.status, 403, `API clients cannot call ${path}: ${await response.text()}`);
+    }
   }
   console.log('PASS profile: DSH authentication protects tool policy reads and browser-only changes');
 }
@@ -68,6 +72,15 @@ export async function runProfileSmoke(installed, options = {}) {
   const profile = join(taskHome, 'profiles', 'web');
   const fixture = join(taskHome, 'fixture-provider');
   const env = { ...process.env, ELECTRON_RUN_AS_NODE: '1', DSH_HOME: taskHome };
+  let desktopAuth;
+  if (!options.packageSpec && !options.onReady) {
+    try {
+      desktopAuth = pathToFileURL(installed.resolve('@deepseek-ai/dsh-host-authentication-desktop')).href;
+      env.FIXTURE_DESKTOP_SECRET = randomBytes(32).toString('base64url');
+    } catch (error) {
+      if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    }
+  }
   let child;
   let closed;
   let logs = '';
@@ -156,8 +169,10 @@ export async function runProfileSmoke(installed, options = {}) {
         order: 5
         plugins: []
 `);
-    writeFileSync(join(fixture, 'index.js'), `export const inject = ['tools'];
+    writeFileSync(join(fixture, 'index.js'), `${desktopAuth ? `import * as desktop from ${JSON.stringify(desktopAuth)};` : ''}
+export const inject = ['tools'];
 export function apply(ctx) {
+  ${desktopAuth ? 'ctx.plugin(desktop, { readSecret: () => process.env.FIXTURE_DESKTOP_SECRET });' : ''}
   ctx.tools.register({
     name: 'profile_probe_custom', description: 'Isolated registration fixture',
     parameters: { type: 'object', properties: {} },
@@ -278,10 +293,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       return;
     }
 
-    const save = async (draft) => {
+    const save = async (draft, credentials = headers) => {
       const response = await fetch(`${origin}${routePath}/save`, {
         method: 'POST',
-        headers: { ...headers, 'content-type': 'application/json' },
+        headers: { ...credentials, 'content-type': 'application/json' },
         body: JSON.stringify(draft),
       });
       return { status: response.status, body: await response.json() };
@@ -289,6 +304,26 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(inventory.editable, true);
     assert.match(inventory.configVersion, /^[a-f0-9]{64}$/);
     const originalDraft = { sources: {}, discovery: true, unlisted: 'open', roles: {} };
+    if (desktopAuth) {
+      const desktop = { ...guardHeaders, cookie: 'dsh-desktop-session=' + env.FIXTURE_DESKTOP_SECRET, origin };
+      const scan = async () => (await fetch(`${origin}${routePath}/inventory`, { headers: desktop })).json();
+      assert.equal((await scan()).editable, true, 'Desktop owner can edit');
+      const draft = { ...originalDraft, configVersion: inventory.configVersion,
+        roles: { standard: { mode: 'open', groups: { '@plugin/removed': 'off' }, tools: {} } } };
+      const crossSite = await fetch(`${origin}${routePath}/save`, {
+        method: 'POST', headers: { ...desktop, origin: 'https://other.example' }, body: JSON.stringify(draft),
+      });
+      assert.equal(crossSite.status, 403);
+      const saved = await save(draft, desktop);
+      assert.equal(saved.body.saved, true, JSON.stringify(saved));
+      const rescanned = await scan();
+      assert.equal(rescanned.configVersion, saved.body.configVersion);
+      assert.deepEqual(rescanned.roles.find(role => role.id === 'standard').groups, draft.roles.standard.groups);
+      const clean = await save({ ...originalDraft, configVersion: rescanned.configVersion }, desktop);
+      assert.equal(clean.body.saved, true, JSON.stringify(clean));
+      assert.equal((await scan()).configVersion, inventory.configVersion);
+      console.log('PASS profile: real Desktop credential saves, rescans and removes a stale rule');
+    }
     const drafts = [
       { ...originalDraft, roles: { standard: { mode: 'open', groups: { '@mcp/fixture__docs': 'off' }, tools: {} } } },
       { ...originalDraft, unlisted: 'closed' },
@@ -342,6 +377,33 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       assert.deepEqual(filtered.servers, expectedPromptVisibility);
       console.log('PASS profile: the saved server policy also reports per-server prompt visibility');
       if (options.packageSpec) console.log('PASS package install: a fresh DSH profile boots the candidate archive');
+    }
+    if (!options.packageSpec) {
+      // Reproduce a provider being removed while exposure cannot observe
+      // disposal events. Restore it later without changing the saved policy.
+      const groups = { [custom.source]: 'off' };
+      const saved = await save({ ...originalDraft, configVersion: mcpSave.body.configVersion,
+        roles: { standard: { mode: 'open', groups, tools: {} } } });
+      assert.equal(saved.body.saved, true);
+      await stopHost();
+      const original = readFileSync(manifestPath, 'utf8');
+      const detached = JSON.parse(original);
+      detached.dsh.profile.bundles = detached.dsh.profile.bundles.filter(id => id !== 'dsh-fixture-provider');
+      delete detached.dependencies['dsh-fixture-provider'];
+      writeFileSync(manifestPath, JSON.stringify(detached));
+      const offline = await startHost();
+      const role = offline.inventory.roles.find(row => row.id === 'standard');
+      assert.equal(role.catalogComplete, true);
+      assert.equal(offline.inventory.roleTools.standard.some(tool => tool.name === custom.name), false);
+      assert.deepEqual(role.groups, groups);
+      assert.equal(offline.inventory.configVersion, saved.body.configVersion);
+      assert.deepEqual(offline.inventory.diagnostics, []);
+      await stopHost();
+      writeFileSync(manifestPath, original);
+      const returned = await startHost();
+      const effective = await fetch(`${returned.origin}${routePath}/effective?role=standard`, { headers: returned.headers });
+      assert.deepEqual((await effective.json()).hidden, [custom.name]);
+      console.log('PASS profile: offline provider removal refreshes the catalog and reinstallation restores its rule');
     }
   } finally {
     await stopHost();

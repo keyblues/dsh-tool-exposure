@@ -948,6 +948,24 @@ function makeProviderDisplay(ctx) {
   };
 }
 
+// Probe exactly the row that a subsequent save would edit. A partial
+// installation can expose ConfigEditor before the bundle is editable.
+function configTarget(ctx) {
+  const editor = optionalService(ctx, 'configEditor');
+  if (typeof editor?.edit !== 'function') {
+    return { reason: 'missing_editor', hint: '当前环境没有 configEditor 服务，无法从页面保存。' };
+  }
+  try {
+    const entries = editor.entries?.() ?? [];
+    const matches = entries.filter(({ options }) => options?.id === ROW_ID
+      && (options.name === undefined || options.name === name));
+    if (matches.length === 1) return { editor, entry: matches[0] };
+  } catch {
+    // The Loader may be reconciling entries during a reload.
+  }
+  return { reason: 'missing_entry', hint: `找不到本插件在 profile 中的配置行（id: ${ROW_ID}），请检查插件是否已启用并重新扫描。` };
+}
+
 /** 组装矩阵页所需的完整数据。 */
 async function buildInventory(ctx, config) {
   const tools = ctx.tools;
@@ -968,10 +986,12 @@ async function buildInventory(ctx, config) {
   }
   for (const role of roles) {
     let catalog = globalCatalog || [];
+    role.catalogComplete = globalCatalog !== null && !role.broken && typeof tools.presetToolCatalog === 'function';
     if (!role.broken && presets && typeof tools.presetToolCatalog === 'function') {
       try {
         catalog = await tools.presetToolCatalog(presets, role.id);
       } catch (error) {
+        role.catalogComplete = false;
         diagnostics.push({ level: 'error', text: `读取角色「${role.id}」的工具失败：${error instanceof Error ? error.message : String(error)}` });
       }
     }
@@ -1019,20 +1039,8 @@ async function buildInventory(ctx, config) {
       diagnostics.push({ level: 'warn', text: `配置里的角色「${roleId}」当前没有对应的 agent preset（配置保留，不影响运行）` });
     }
   }
-  for (const [roleId, role] of Object.entries(config.roles)) {
-    const roleIndex = roleIndexes.get(roleId) || globalIndex;
-    for (const groupId of Object.keys(role.groups)) {
-      if (!roleIndex.groups.some((group) => group.id === groupId)) {
-        diagnostics.push({ level: 'warn', text: `角色「${roleId}」引用了不存在的工具组「${groupId}」` });
-      }
-    }
-    for (const name of Object.keys(role.tools)) {
-      if (!roleIndex.owner.has(name)) {
-        diagnostics.push({ level: 'warn', text: `角色「${roleId}」引用了未受管的工具「${name}」` });
-      }
-    }
-  }
-
+  // An absent provider may just be offline. The page reconciles overrides
+  // against the current draft and complete catalogs, never prunes on read.
   const roleViews = roles.map((role) => {
     const entry = roleEntryOf(config, role.id);
     const roleIndex = roleIndexes.get(role.id);
@@ -1043,6 +1051,7 @@ async function buildInventory(ctx, config) {
       description: role.description,
       isDefault: role.isDefault,
       broken: role.broken,
+      catalogComplete: role.catalogComplete,
       configured: entry !== null,
       mode: entry === null ? (config.unlisted === 'closed' ? 'allow' : 'open') : entry.mode,
       groups: entry === null ? {} : entry.groups,
@@ -1066,8 +1075,7 @@ async function buildInventory(ctx, config) {
   const globalTools = wireCatalog(globalCatalog || []);
   const roleTools = Object.fromEntries([...roleCatalogs].map(([id, items]) => [id, wireCatalog(items)]));
 
-  const editor = optionalService(ctx, 'configEditor');
-  const editable = Boolean(editor && typeof editor.edit === 'function');
+  const target = configTarget(ctx);
 
   // 配置里有、但当前名册里已经没有的角色（preset 被卸载/改名）。页面不渲染它们，
   // 但必须原样回传给客户端并在保存时保留，否则一次保存就会静默删掉这些策略。
@@ -1105,8 +1113,9 @@ async function buildInventory(ctx, config) {
     managed: index.managed.length,
     ungrouped: index.ungrouped,
     diagnostics,
-    editable,
-    editableHint: editable ? null : '当前环境没有 configEditor 服务，无法从页面保存；请直接编辑本 profile 的 cordis.patch.yml。',
+    editable: Boolean(target.entry),
+    readonlyReason: target.reason,
+    editableHint: target.hint ?? null,
     generatedAt: Date.now(),
   };
 }
@@ -1251,21 +1260,8 @@ async function saveDraft(ctx, draft) {
   if (expectedVersion !== undefined && (typeof expectedVersion !== 'string' || !/^[a-f0-9]{64}$/.test(expectedVersion))) {
     return { status: 400, body: { ok: false, error: 'Invalid configVersion' } };
   }
-  const editor = optionalService(ctx, 'configEditor');
-  if (!editor || typeof editor.edit !== 'function') {
-    return {
-      status: 200,
-      body: { ok: false, error: '当前环境没有 configEditor 服务，无法从页面保存；请直接编辑本 profile 的 cordis.patch.yml。' },
-    };
-  }
-  const entries = typeof editor.entries === 'function' ? editor.entries() : [];
-  const entry = (Array.isArray(entries) ? entries : []).find((candidate) => candidate?.options?.id === ROW_ID);
-  if (entry === undefined) {
-    return {
-      status: 200,
-      body: { ok: false, error: `找不到本插件在 profile 中的配置行（id: ${ROW_ID}），请直接编辑本 profile 的 cordis.patch.yml。` },
-    };
-  }
+  const { editor, entry, hint, reason } = configTarget(ctx);
+  if (!entry) return { status: 200, body: { ok: false, error: hint, code: reason } };
   const savedVersion = configVersion(config);
   await editor.edit(entry, (current) => {
     // The editor reads the current value under its write lock, including changes
@@ -1339,6 +1335,27 @@ function readJsonBody(req) {
   });
 }
 
+// Owner API credentials are read-only. Desktop 0.3 uses a private Peer
+// without a DeviceHub binding. Ask DSH to verify just its credential, so an
+// unrelated API cookie cannot authenticate a fabricated Desktop cookie.
+function isInteractivePeer(ctx, connection, req, peer, admittedPeer) {
+  if (!peer?.id || peer.signal?.aborted) return false;
+  if (peer.id === connection.browserPeer?.id) return true;
+  if (!admittedPeer) return false;
+  if (optionalService(ctx, 'deviceHub')?.lookup?.(peer)) return true;
+  const { cookie } = req.headers;
+  if (typeof cookie !== 'string') return false;
+  const desktop = cookie.split(';').map((part) => part.trim())
+    .filter((part) => /^dsh-desktop-session\s*=/.test(part));
+  if (desktop.length !== 1) return false;
+  // The required route has already applied the WebServer source policy.
+  const verified = optionalService(ctx, 'connection.authentication')?.authenticate?.({
+    headers: { cookie: desktop[0] },
+    socket: req.socket,
+  });
+  return verified?.peer?.id === peer.id && verified.peer.principal?.kind === 'owner';
+}
+
 function createRouteHandler(ctx, config) {
   return async function handle(req, res, admittedPeer) {
     // Node 会把重复的请求头合并成 "1, 1"，按逗号列表判断，避免误拒。
@@ -1363,12 +1380,13 @@ function createRouteHandler(ctx, config) {
         return;
       }
       const peer = admission.peer;
-      // 0.3 binds each browser login to its own Peer in DeviceHub. API Peers
-      // have no login binding, even when their principal is the owner.
-      if (peer?.principal?.kind !== 'owner' || (req.method === 'POST'
-        && peer.id !== connection.browserPeer?.id
-        && !(admittedPeer && optionalService(ctx, 'deviceHub')?.lookup?.(peer)))) {
+      if (peer?.principal?.kind !== 'owner') {
         sendJson(res, 403, { ok: false, error: 'forbidden' });
+        return;
+      }
+      const interactive = isInteractivePeer(ctx, connection, req, peer, admittedPeer);
+      if (req.method === 'POST' && !interactive) {
+        sendJson(res, 403, { ok: false, code: 'interactive_required', error: 'Open Tool Exposure in DSH Desktop or a signed-in DSH browser to make changes.' });
         return;
       }
 
@@ -1381,11 +1399,16 @@ function createRouteHandler(ctx, config) {
       }
       const sub = url.pathname.startsWith(`${ROUTE_PREFIX}/`) ? url.pathname.slice(ROUTE_PREFIX.length) : '';
       if (req.method === 'GET' && sub === '/ping') {
-        sendJson(res, 200, { ok: true, rowId: ROW_ID, editable: Boolean(optionalService(ctx, 'configEditor')) });
+        sendJson(res, 200, { ok: true, rowId: ROW_ID, editable: interactive && Boolean(configTarget(ctx).entry) });
         return;
       }
       if (req.method === 'GET' && sub === '/inventory') {
-        sendJson(res, 200, await buildInventory(ctx, config));
+        const inventory = await buildInventory(ctx, config);
+        if (!interactive) {
+          inventory.editable = false;
+          inventory.readonlyReason = 'interactive_required';
+        }
+        sendJson(res, 200, inventory);
         return;
       }
       if (req.method === 'GET' && sub === '/effective') {

@@ -172,7 +172,15 @@ window.__ModuleLoader__.load({
         rescanDone: 'Tool list updated.',
         rescanWaiting: 'Your changes were saved. Waiting for DSH to load them.',
         dismissNotice: 'Dismiss message',
-        rescanDiscard: 'Rescanning discards unsaved changes. Continue?',
+        rescanKept: 'Tool list updated. Your draft is intact.',
+        rescanDiscard: 'Settings changed elsewhere. Discard your draft and load the new settings?',
+        interactiveRequired: 'Open Tool Exposure in DSH Desktop or sign in to DSH Web to edit settings.',
+        missingEntry: 'DSH cannot find the tool-exposure configuration. Check that the plugin is enabled, then rescan.',
+        inactiveTitle: 'Unmatched rules ({count})',
+        inactiveHint: 'These rules apply again when the group or tool returns. Remove a rule from the draft only if you no longer need it, then save.',
+        inactiveRemove: 'Remove rule',
+        inactiveAll: 'Remove all unmatched rules from draft',
+        inactiveTool: 'Tool',
         removeGroupConfirm: 'Remove tool group "{label}" from the draft?',
         diagnosticsTitle: 'Warnings',
         effectiveTitle: 'Effective tools',
@@ -304,7 +312,15 @@ window.__ModuleLoader__.load({
         rescanDone: '工具清单已更新。',
         rescanWaiting: '修改已保存，正在等 DSH 载入。',
         dismissNotice: '关闭提示',
-        rescanDiscard: '重新扫描会丢弃未保存的修改，继续吗？',
+        rescanKept: '工具清单已更新，未保存的修改已保留。',
+        rescanDiscard: '配置已在别处更新。要放弃当前草稿并载入最新配置吗？',
+        interactiveRequired: '请从 DSH 桌面端打开「工具暴露」，或登录 DSH 网页端后再修改设置。',
+        missingEntry: 'DSH 未找到可编辑的 tool-exposure 配置行。请确认插件已启用，再重新扫描。',
+        inactiveTitle: '暂未匹配的规则（{count}）',
+        inactiveHint: '工具组或工具恢复后，这些规则会再次生效。确认不再需要时，可从草稿中移除并保存。',
+        inactiveRemove: '移除规则',
+        inactiveAll: '从草稿移除全部未匹配规则',
+        inactiveTool: '工具',
         removeGroupConfirm: '从草稿中删除工具组「{label}」？',
         diagnosticsTitle: '提示',
         effectiveTitle: '最终可见工具',
@@ -529,8 +545,9 @@ window.__ModuleLoader__.load({
         payload = null;
       }
       if (!response.ok) {
-        const detail =
-          isObject(payload) && typeof payload.error === 'string' && payload.error !== ''
+        const detail = response.status === 401 || payload?.code === 'interactive_required'
+          ? t('interactiveRequired')
+          : isObject(payload) && typeof payload.error === 'string' && payload.error !== ''
             ? payload.error
             : `HTTP ${response.status}`;
         const error = new Error(detail);
@@ -701,10 +718,6 @@ window.__ModuleLoader__.load({
         groups: base !== null ? copyOverrides(base.groups) : {},
         tools: base !== null ? copyOverrides(base.tools) : {},
       };
-    }
-
-    function withRole(draft, roleId, entry) {
-      return { ...draft, roles: { ...draft.roles, [roleId]: entry } };
     }
 
     function serializeDraft(draft) {
@@ -944,7 +957,15 @@ window.__ModuleLoader__.load({
         };
       }, []);
 
-      const applyInventory = React.useCallback((payload, manual = false) => {
+      const updateCatalog = React.useCallback((payload) => {
+        const roleIds = (Array.isArray(payload.roles) ? payload.roles : [])
+          .filter((role) => isObject(role) && typeof role.id === 'string' && role.id !== '')
+          .map((role) => role.id);
+        setInventory(payload);
+        setSelectedRole((current) => (roleIds.includes(current) ? current : roleIds[0] || ''));
+      }, []);
+
+      const applyInventory = React.useCallback((payload, manual = false, keepDraft = false) => {
         const nextDraft = draftFromInventory(payload);
         const version = typeof payload.configVersion === 'string' ? payload.configVersion : null;
         const confirmation = memory?.awaitingSnapshot;
@@ -955,20 +976,17 @@ window.__ModuleLoader__.load({
           if (!externalUpdate && !matchesSavedConfig(payload, confirmation, nextDraft)) return false;
           memory.awaitingSnapshot = null;
         }
-        const roleIds = (Array.isArray(payload.roles) ? payload.roles : [])
-          .filter((role) => isObject(role) && typeof role.id === 'string' && role.id !== '')
-          .map((role) => role.id);
-        setInventory(payload);
+        updateCatalog(payload);
+        if (keepDraft) return true;
         setDraft(nextDraft);
         setBaseline(nextDraft);
         setConfigVersion(version);
         setAddForm(null);
         setRenameForm(null);
-        setSelectedRole((current) => (roleIds.includes(current) ? current : roleIds[0] || ''));
         setPhase('ready');
         setErrorText('');
         return true;
-      }, [memory]);
+      }, [memory, updateCatalog]);
 
       const load = React.useCallback(async () => {
         const token = ++seq.current;
@@ -1033,8 +1051,8 @@ window.__ModuleLoader__.load({
               if (memory) memory.awaitingSnapshot = null;
               setNotice((current) => current?.kind === 'rescanWaiting' ? null : current);
               // 后台重扫期间用户又改了草稿：不能用服务端状态覆盖。
-              if (draftRef.current === null || stableSnapshot(serializeDraft(draftRef.current)) !== confirmation.snapshot) return;
-              applyInventory(payload);
+              if (draftRef.current === null) return;
+              applyInventory(payload, false, stableSnapshot(serializeDraft(draftRef.current)) !== confirmation.snapshot);
               return;
             } catch {
               if (!stillCurrent()) return;
@@ -1062,6 +1080,22 @@ window.__ModuleLoader__.load({
 
       const changeUnlisted = (value) => {
         updateDraft((current) => ({ ...current, unlisted: value === 'closed' ? 'closed' : 'open' }));
+      };
+
+      // Undoing the last edit on an inherited role must not silently pin
+      // its mode. Explicitly configured roles keep their own baseline.
+      const withRole = (current, roleId, entry) => {
+        const original = baseline?.roles[roleId];
+        const fallback = current.unlisted === 'closed' ? 'allow' : 'open';
+        const roles = { ...current.roles };
+        if (!original?.configured && entry.mode === fallback
+          && !Object.keys(entry.groups).length && !Object.keys(entry.tools).length) {
+          if (original) roles[roleId] = original;
+          else delete roles[roleId];
+        } else {
+          roles[roleId] = entry;
+        }
+        return { ...current, roles };
       };
 
       const changeMode = (roleId, mode) => {
@@ -1276,6 +1310,7 @@ window.__ModuleLoader__.load({
         const makeIndex = (catalog) => buildLocalIndex(draft.sources, catalog.map((tool) => tool.name), draft.discovery, catalog, mcpServerNames);
         const fallbackMode = draft.unlisted === 'closed' ? 'allow' : 'open';
         const roleViews = Object.create(null);
+        const inactive = [];
         for (const role of Array.isArray(inventory.roles) ? inventory.roles : []) {
           if (!isObject(role) || typeof role.id !== 'string' || role.id === '') continue;
           const stored = draft.roles[role.id];
@@ -1283,6 +1318,19 @@ window.__ModuleLoader__.load({
           const mode = configured ? (stored.mode === 'allow' ? 'allow' : 'open') : fallbackMode;
           const overrides = configured ? stored : { groups: {}, tools: {} };
           const index = makeIndex(catalogForRole(role.id));
+          // Compare against this preset's draft index. A failed preset mount
+          // only has a fallback catalog and cannot establish absence.
+          if (configured && role.catalogComplete && !role.broken) {
+            const groupIds = new Set(index.groups.map((group) => group.id));
+            for (const [key, value] of Object.entries(overrides.groups)) {
+              if (!groupIds.has(key) && (draft.discovery || !key.startsWith('@'))) {
+                inactive.push({ roleId: role.id, field: 'groups', key, value });
+              }
+            }
+            for (const [key, value] of Object.entries(overrides.tools)) {
+              if (!index.owner.has(key)) inactive.push({ roleId: role.id, field: 'tools', key, value });
+            }
+          }
           const visible = new Set();
           const groupState = {};
           for (const group of index.groups) groupState[group.id] = { visible: 0, total: group.tools.length };
@@ -1307,13 +1355,15 @@ window.__ModuleLoader__.load({
         const index = roleViews[selectedRole]?.index || makeIndex(selectedTools);
         const descriptions = new Map();
         for (const tool of selectedTools) descriptions.set(tool.name, typeof tool.description === 'string' ? tool.description : '');
-        return { index, roles: roleViews, descriptions };
+        return { index, roles: roleViews, descriptions, inactive };
       }, [inventory, draft, selectedRole, groupLocale]);
 
       const draftSnapshot = React.useMemo(() => (draft === null ? '' : stableSnapshot(draft)), [draft]);
       const baselineSnapshot = React.useMemo(() => (baseline === null ? '' : stableSnapshot(baseline)), [baseline]);
       const dirty = draftSnapshot !== '' && baselineSnapshot !== '' && draftSnapshot !== baselineSnapshot;
       const editable = inventory !== null && inventory.editable !== false;
+      const readonlyHint = inventory?.readonlyReason === 'interactive_required' ? t('interactiveRequired')
+        : inventory?.readonlyReason === 'missing_entry' ? t('missingEntry') : t('readonlyHint');
       const locked = busy !== '' || !editable;
       const problems = draft === null ? '' : draftProblemOf(draft);
       const roles = (inventory !== null && Array.isArray(inventory.roles) ? inventory.roles : []).filter(
@@ -1331,7 +1381,7 @@ window.__ModuleLoader__.load({
       const save = React.useCallback(async () => {
         if (savingRef.current || busy !== '' || draft === null) return;
         if (!editable) {
-          setNotice({ tone: 'error', text: t('readonlyHint') });
+          setNotice({ tone: 'error', text: readonlyHint });
           return;
         }
         if (problems !== '') {
@@ -1340,6 +1390,7 @@ window.__ModuleLoader__.load({
         }
         if (!dirty) return;
         savingRef.current = true;
+        seq.current += 1;
         setBusy('save');
         setNotice(null);
         const postedDraft = JSON.parse(JSON.stringify(draft));
@@ -1378,27 +1429,32 @@ window.__ModuleLoader__.load({
           savingRef.current = false;
           if (mounted.current) setBusy('');
         }
-      }, [busy, draft, editable, problems, dirty, configVersion, refreshAfterSave, memory]);
+      }, [busy, draft, editable, readonlyHint, problems, dirty, configVersion, refreshAfterSave, memory]);
 
-      const rescan = React.useCallback(async () => {
-        if (busy !== '') return;
-        if (dirty) {
-          if (
-            typeof window !== 'undefined' &&
-            typeof window.confirm === 'function' &&
-            !window.confirm(t('rescanDiscard'))
-          ) {
-            return;
-          }
+      const rescan = React.useCallback(async (background = false) => {
+        if (busy !== '' || savingRef.current || !inventory) return;
+        if (!background) {
+          setBusy('rescan');
+          setNotice(null);
         }
-        setBusy('rescan');
-        setNotice(null);
         const token = ++seq.current;
         try {
           const payload = await requestJson(ROUTE_INVENTORY);
           if (!mounted.current || token !== seq.current) return;
-          if (applyInventory(payload, true)) {
-            setNotice({ tone: 'ok', text: t('rescanDone') });
+          const sameVersion = configVersion !== null
+            ? payload.configVersion === configVersion
+            : stableSnapshot(serializeDraft(draftFromInventory(payload))) === stableSnapshot(serializeDraft(baseline));
+          const editing = dirty || draftRef.current !== draft;
+          const waitingForReload = memory?.awaitingSnapshot && payload.configVersion === memory.awaitingSnapshot.baseVersion;
+          if (editing && !sameVersion && !waitingForReload) {
+            if (background || !window.confirm?.(t('rescanDiscard'))) {
+              setNotice({ tone: 'error', text: t('saveConflict') });
+              return;
+            }
+          }
+          const keepDraft = (editing || background) && sameVersion;
+          if (applyInventory(payload, !background, keepDraft)) {
+            if (!background) setNotice({ tone: 'ok', text: keepDraft ? t('rescanKept') : t('rescanDone') });
           } else if (memory?.awaitingSnapshot) {
             setNotice({ tone: 'info', kind: 'rescanWaiting', text: t('rescanWaiting') });
           }
@@ -1407,11 +1463,33 @@ window.__ModuleLoader__.load({
           setNotice({ tone: 'error', text: fill(t('rescanFailed'), { error: errorTextOf(error) }) });
         } finally {
           if (mounted.current && token === seq.current) {
-            setBusy('');
+            if (!background) setBusy('');
             if (memory?.awaitingSnapshot) void refreshAfterSave(memory.awaitingSnapshot);
           }
         }
-      }, [busy, dirty, applyInventory, memory, refreshAfterSave]);
+      }, [busy, inventory, dirty, draft, baseline, configVersion, applyInventory, memory, refreshAfterSave]);
+
+      // A draft can outlive an installation change while the panel is closed.
+      const scanRef = React.useRef(rescan);
+      scanRef.current = rescan;
+      React.useEffect(() => {
+        const refresh = () => { if (!memory?.awaitingSnapshot) void scanRef.current(true); };
+        if (restored?.dirty) refresh();
+        window.addEventListener('focus', refresh);
+        return () => window.removeEventListener('focus', refresh);
+      }, [memory]);
+
+      const removeInactive = (items) => {
+        updateDraft((current) => {
+          const roles = { ...current.roles };
+          for (const { roleId, field, key, value } of items) {
+            if (roles[roleId]?.[field]?.[key] !== value) continue;
+            if (roles[roleId] === current.roles[roleId]) roles[roleId] = ensureRoleEntry(current, roleId);
+            delete roles[roleId][field][key];
+          }
+          return { ...current, roles };
+        });
+      };
 
       const liftSessions = React.useCallback(async () => {
         if (busy !== '') return;
@@ -1757,7 +1835,7 @@ window.__ModuleLoader__.load({
                 // 只能 hover 才看到原因的禁用按钮更可诊断。
                 disabled: locked || !dirty || !editable,
                 'aria-busy': busy === 'save',
-                title: !editable ? t('readonlyHint') : problems !== '' ? problems : undefined,
+                title: !editable ? readonlyHint : problems !== '' ? problems : undefined,
                 onClick: () => void save(),
               },
               t('save'),
@@ -1767,7 +1845,19 @@ window.__ModuleLoader__.load({
 
       return frame(h(React.Fragment, null,
 
-        !editable ? h('p', { className: 'tx-hint' }, t('readonlyHint')) : null,
+        !editable ? h('p', { className: 'tx-hint' }, readonlyHint) : null,
+        view.inactive.length > 0 ? h('details', { className: 'tx-inactive' },
+          h('summary', null, fill(t('inactiveTitle'), { count: view.inactive.length })),
+          h('p', { className: 'tx-rowDesc' }, t('inactiveHint')),
+          view.inactive.map((item) => h('div', { className: 'tx-inactiveRow', key: JSON.stringify(item) },
+            h('span', null, item.roleId, ' · ', item.field === 'groups' ? t('groupsTitle') : t('inactiveTool'),
+              ' · ', h('code', null, item.key), ' · ', item.value === 'on' ? t('toolVisible') : t('toolHidden')),
+            h('button', { type: 'button', className: 'tx-btn tx-btnSm', disabled: locked,
+              onClick: () => removeInactive([item]) }, t('inactiveRemove')),
+          )),
+          view.inactive.length > 1 ? h('button', { type: 'button', className: 'tx-btn tx-btnSm tx-btnOutline',
+            disabled: locked, onClick: () => removeInactive(view.inactive) }, t('inactiveAll')) : null,
+        ) : null,
         diagnostics.length > 0
           ? h(
               'div',
@@ -2307,6 +2397,10 @@ window.__ModuleLoader__.load({
 }
 .tx-page{box-sizing:border-box;width:100%;min-width:0;min-height:0;flex:1;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:32px var(--tx-page-inset) 48px;display:flex;flex-direction:column;align-items:center;gap:32px}
 .tx-page>*{flex:none;width:100%;max-width:var(--tx-content-width)}
+.tx-inactive{box-sizing:border-box;padding:10px 14px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px}
+.tx-inactive summary{cursor:pointer;font-weight:500}
+.tx-inactiveRow{display:flex;align-items:center;justify-content:space-between;gap:12px;overflow-wrap:anywhere;padding:6px 0;border-top:.5px solid var(--dsw-alias-border-l1)}
+.tx-inactive>.tx-btn{margin-top:8px}
 .tx-workspace{display:grid;grid-template-columns:224px minmax(0,1fr);gap:40px;align-items:start;width:100%;min-width:0}
 .tx-rolePanel{position:sticky;top:0;box-sizing:border-box;max-height:calc(100dvh - 200px);overflow:hidden;gap:16px;padding:0}
 .tx-editor{display:flex;flex-direction:column;gap:32px;min-width:0}

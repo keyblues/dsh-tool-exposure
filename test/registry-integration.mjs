@@ -44,6 +44,8 @@ const hook = registerHooks({
 });
 const { Context } = await import(pathToFileURL(installed.resolve('@deepseek-ai/cordis')).href);
 const { ToolsService } = await import(pathToFileURL(toolsEntry).href);
+const pipeline = typeof ToolsService.prototype.setRoot === 'function'
+  ? await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-tools/pipeline')).href) : null;
 const { createScope, scopeOf, scopeParentOf, bindScopeParent } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-scope')).href);
 const { default: Registry } = await import('../registry.js');
 const { apply: applyExposure, __test: Host } = await import('../index.js');
@@ -53,6 +55,7 @@ root.provide('systemPrompt', { tools() { return () => {}; } });
 const registryFiber = root.plugin(Registry);
 for (let attempt = 0; attempt < 30 && !root.get('tools'); attempt += 1) await new Promise(setImmediate);
 const tools = root.get('tools');
+if (pipeline) tools.setRoot(new pipeline.NativeToolRegistry());
 assert.ok(tools instanceof ToolsService, 'tracking service retains the official ToolsService');
 console.log('PASS registry: starts as the official ToolsService with source tracking');
 let ownerContext;
@@ -163,6 +166,7 @@ try {
   }
 
   async function schemaNames(agent) {
+    if (pipeline) return pipeline.ToolStep.capture(tools, agent).declarations.map(({ name }) => name);
     const toolSet = await tools.resolve({ agent, signal: new AbortController().signal });
     try {
       return tools.schemas(agent, toolSet).map(({ name }) => name);
@@ -172,29 +176,30 @@ try {
   }
 
   let lifecycle = root.plugin(lifecyclePlugin, savedRules);
+  const executable = (name, agent) => pipeline ? tools.get(name, agent) : tools.executable(name, agent);
   try {
     await lifecycle.inertia;
     const { agent: switching, binding } = openAgent(presetA.key);
-    assert.ok(tools.executable('notes_status', switching));
+    assert.ok(executable('notes_status', switching));
     const revision = tools.catalogRevision;
     binding.rebind(presetB.key);
     root.emit('tools/change');
     await new Promise(setImmediate);
     assert.equal(tools.catalogRevision, revision, 'rebinding need not register tools');
-    assert.equal(tools.executable('notes_status', switching), undefined);
+    assert.equal(executable('notes_status', switching), undefined);
 
     const { agent: revising, binding: sameRoleBinding } = openAgent(presetA.key);
-    assert.ok(tools.executable('notes_find', revising));
+    assert.ok(executable('notes_find', revising));
     sameRoleBinding.rebind(nextPreset.key);
     root.emit('tools/change');
     await new Promise(setImmediate);
     assert.equal(tools.catalogRevision, revision);
-    assert.ok(tools.executable('notes_revise', revising));
-    assert.equal(tools.executable('notes_find', revising), undefined);
+    assert.ok(executable('notes_revise', revising));
+    assert.equal(executable('notes_find', revising), undefined);
     console.log('PASS registry: an empty session follows role and preset changes without new registrations');
 
     const { agent: unbound } = openAgent();
-    assert.equal(tools.executable('notes_status', unbound), undefined, 'closed fallback applies on creation');
+    assert.equal(executable('notes_status', unbound), undefined, 'closed fallback applies on creation');
     assert.deepEqual(await schemaNames(unbound), []);
     bindScopeParent(unbound, presetA.key);
     const resolved = await schemaNames(unbound);
@@ -301,6 +306,8 @@ try {
   if (promptModules) {
     const [{ default: SystemPrompt, renderPrompt }, { default: McpResources }] = promptModules;
     const promptRoot = new Context();
+    // No persistent sessions in this assembly fixture.
+    if (pipeline) promptRoot.provide('sessionProjections', { register: async () => ({}) });
     const promptFiber = promptRoot.plugin(SystemPrompt, {});
     for (let attempt = 0; attempt < 30 && !promptRoot.get('systemPrompt'); attempt += 1) await new Promise(setImmediate);
     const promptService = promptRoot.get('systemPrompt');
@@ -308,7 +315,8 @@ try {
     const promptRegistry = promptRoot.plugin(Registry);
     await promptRegistry.inertia;
     const promptTools = promptRoot.get('tools');
-    promptTools.setExecutor({
+    if (pipeline) promptTools.setRoot(new pipeline.NativeToolRegistry());
+    else promptTools.setExecutor({
       describe: (definitions) => ({ schemas: definitions.map(({ name, description, parameters }) => ({ name, description, parameters })) }),
     });
     const idaTool = 'mcp__ida__lookup';
@@ -345,6 +353,7 @@ try {
       promptRoot.provide('agents', { list: () => [mcpAgent] }),
     ];
     async function assembleStep(agent = mcpAgent) {
+      if (pipeline) return promptService.assemble({ scope: agent, toolStep: pipeline.ToolStep.capture(promptTools, agent) });
       const toolSet = await promptTools.resolve({ agent, signal: new AbortController().signal });
       try {
         return await promptService.assemble({ scope: agent, toolSet });

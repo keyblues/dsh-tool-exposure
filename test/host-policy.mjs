@@ -269,7 +269,7 @@ async function inventoryFixture() {
     tools,
     get(name) {
       if (name === 'agentPresets') return { list: async () => [{ id: 'known', name: 'Known' }] };
-      if (name === 'configEditor') return { edit() {}, entries: () => [] };
+      if (name === 'configEditor') return { edit() {}, entries: () => [{ options: { id: T.ROW_ID, name: 'dsh-tool-exposure' } }] };
       return undefined;
     },
   };
@@ -748,7 +748,7 @@ check('buildInventory: roles, orphanRoles, diagnostics, managed/ungrouped', () =
     inventory.diagnostics.some((item) => item.text.includes('bad') && item.text.includes('丢弃')),
     'invalid orphan diagnostic mentions the drop',
   );
-  ok(inventory.diagnostics.some((item) => item.text.includes('dead_tool')), 'unmanaged tool diagnostic');
+  ok(!inventory.diagnostics.some((item) => item.text.includes('dead_tool')), 'do not compare a removed preset against the global catalog');
   eq(inventory.managed, 2, 'managed count');
   eq(inventory.ungrouped, ['read'], 'ungrouped');
   eq(inventory.editable, true, 'editable');
@@ -1037,6 +1037,11 @@ const missingEntry = await callRoute(
   missingEntryHandler,
   fakeRequest('POST', '/plugins/dsh-tool-exposure/save', { ...guard, origin: 'http://127.0.0.1:1130' }, validBody),
 );
+const missingEntryInventory = await callRoute(missingEntryHandler, fakeRequest('GET', T.ROUTE_PREFIX + '/inventory', guard));
+check('route: missing configuration row is read-only before the first edit', () => {
+  eq(missingEntryInventory.payload.editable, false);
+  eq(missingEntryInventory.payload.readonlyReason, 'missing_entry');
+});
 const editFailHandler = T.createRouteHandler(
   routeCtx({ entries: () => [{ options: { id: 'tool-exposure' } }], edit: async () => { throw new Error('boom'); } }, []),
   ROUTE_CONFIG,
