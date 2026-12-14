@@ -21,7 +21,10 @@ const catalog = [
 function evaluate(api, raw, role) {
   const config = api.normalizeConfig(raw);
   const index = api.buildToolIndex(config, catalog.map(t => t.name), catalog, ['docs', 'empty']);
-  return { config, owners: index.owner, policy: api.resolveRolePolicy(config, role, index) };
+  const owners = new Map(index.owner);
+  // Compare the old aggregate identity only for the fixture's official plugin.
+  if (owners.get('lookup') === '@official/core') owners.set('lookup', '@official');
+  return { config, owners, policy: api.resolveRolePolicy(config, role, index) };
 }
 
 let count = 0;

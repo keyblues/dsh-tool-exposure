@@ -112,6 +112,10 @@ function filterMcpPresentation(assembly, view, context, globalPromptNames) {
       continue;
     }
     const name = typeof section.name === 'string' ? section.name : '';
+    if (name === 'computer-use:dsh-cua' && view.hideCuaPrompt) {
+      changed = true;
+      continue;
+    }
     const isResource = name === RESOURCE_SECTION
       || (typeof section.text === 'string' && section.text.startsWith(RESOURCE_SECTION_HEADING));
     const server = isResource ? null : MCP_SECTION.exec(name);

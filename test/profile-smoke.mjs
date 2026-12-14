@@ -9,7 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { copyPluginToProfile, removeTestHome } from './isolated-profile.mjs';
+import { copyPluginToProfile, desktopCuaEntries, removeTestHome } from './isolated-profile.mjs';
 
 const run = promisify(execFile);
 const packageName = 'dsh-tool-exposure';
@@ -214,7 +214,20 @@ export function apply(ctx) {
 `);
     const { initProfile, readPluginMeta } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-app-boot')).href);
     const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-fixture-provider'];
+    const cuaEntries = options.packageSpec ? [] : desktopCuaEntries(installed);
+    const terminalBundle = '@deepseek-ai/dsh-experimental-terminal-bundle';
+    if (cuaEntries.length) bundles.push(terminalBundle);
     const dependencies = { 'dsh-fixture-provider': options.packageSpec ? `link:${fixture}` : '1.0.0' };
+    // Optional on-demand bundle. Load its registration only, without starting a subagent.
+    const codexModules = !options.packageSpec && process.env.DSH_TEST_CODEX_MODULES;
+    const codexBundle = '@deepseek-ai/dsh-subagent-codex';
+    if (codexModules) {
+      for (const name of [codexBundle, '@deepseek-ai/dsh-sdk-protocol', '@deepseek-ai/dsh-brand', '@deepseek-ai/schemastery', '@deepseek-ai/dsh-tool-subagent', '@openai/codex']) {
+        cpSync(join(codexModules, name), join(profile, 'node_modules', name), { recursive: true, dereference: true });
+      }
+      bundles.push(codexBundle);
+      dependencies[codexBundle] = JSON.parse(readFileSync(join(codexModules, codexBundle, 'package.json'), 'utf8')).version;
+    }
     if (!options.packageSpec) {
       bundles.push(packageName);
       dependencies[packageName] = copyPluginToProfile(project, profile);
@@ -255,6 +268,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       config: { ...transport, serverName, failOnStartupError: true },
     });
     const directServers = [directMcp('fixture-mcp-direct', 'fixture__docs')];
+    directServers.push(...cuaEntries);
     const patches = [{ insert: directServers }];
     try {
       installed.resolve('@deepseek-ai/dsh-mcp-manager');
@@ -299,8 +313,25 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       console.log('PASS profile: compact inventory reconstructs every role. JSON bytes', Buffer.byteLength(JSON.stringify(inventory)), '->', Buffer.byteLength(JSON.stringify(compact)));
     }
     const standard = inventory.roleTools.standard;
+    if (codexModules) {
+      assert.equal(standard.find(tool => tool.name === 'subagent_codex')?.source, '@plugin/' + codexBundle);
+      assert.ok(!standard.some(tool => tool.name !== 'subagent_codex' && tool.source === '@plugin/' + codexBundle));
+      console.log('PASS profile: Codex is separate from other subagent providers');
+    }
+    if (cuaEntries.length) {
+      assert.equal(standard.find(tool => tool.name === 'cua_run_code')?.source, '@plugin/@deepseek-ai/dsh-cua-bundle');
+      assert.equal(inventory.roleTools.ptc.find(tool => tool.name === 'cua')?.source, '@plugin/@deepseek-ai/dsh-cua-bundle');
+      assert.ok(!inventory.roleTools.ptc.some(tool => tool.name === 'cua_run_code'));
+      const terminals = standard.filter(tool => tool.source === '@plugin/' + terminalBundle);
+      assert.ok(terminals.some(tool => tool.name === 'terminal_open'));
+      assert.ok(terminals.some(tool => tool.name === 'user_terminal_list'));
+      assert.ok(terminals.every(tool => tool.provider.plugin === terminalBundle));
+      assert.ok(terminals.every(tool => tool.provider.extension), 'Plugin Manager matched the terminal bundle by Loader row');
+      console.log('PASS profile: both terminal modules share one bundle switch for', terminals.length, 'tools');
+      console.log('PASS profile: desktop CUA appears in the correct role catalogs before the first session');
+    }
     assert.ok(standard?.length > 1, 'real standard preset tools are present');
-    assert.ok(standard.some((tool) => tool.source === '@official' && tool.provider?.official));
+    assert.ok(standard.some((tool) => tool.provider?.official && tool.source === (candidateActive ? '@official/core' : '@official')));
     const custom = standard.find((tool) => tool.name === 'profile_probe_custom');
     assert.equal(custom?.provider?.plugin, 'dsh-fixture-provider');
     assert.equal(custom.source, '@plugin/dsh-fixture-provider');
