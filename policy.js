@@ -59,6 +59,8 @@ export function globToRegExp(pattern) {
   };
 }
 
+export const CORE_GROUP = '@official/core';
+
 /** Stable automatic group identities are independent of tool names and registration order. */
 export function providerGroup(provider) {
   if (provider === null || provider === undefined || typeof provider.plugin !== 'string' || provider.plugin === '') {
@@ -67,12 +69,15 @@ export function providerGroup(provider) {
   if (typeof provider.mcpServer === 'string' && MCP_SERVER_NAME.test(provider.mcpServer)) {
     return { id: `@mcp/${provider.mcpServer}`, label: provider.mcpServer, kind: 'mcp' };
   }
-  if (provider.official === true) return { id: '@official', label: 'Official tools', kind: 'official' };
-  return { id: `@plugin/${provider.plugin}`, label: provider.plugin, kind: 'plugin' };
+  const official = provider.official === true;
+  const extension = provider.extension === true
+    || /^@deepseek-ai\/dsh-(?:experimental-|subagent-(?:codex|claude-code)$|timeline$|.+-bundle$)/.test(provider.plugin);
+  if (official && !extension) return { id: CORE_GROUP, label: 'DSH core tools', kind: 'core' };
+  return { id: `@plugin/${provider.plugin}`, label: provider.plugin, kind: official ? 'official' : 'plugin' };
 }
 
 /**
- * 全局 MCP 按服务器归组，其余官方工具归在一起。其他工具优先匹配自定义组。
+ * 官方基础工具合并，扩展按插件归组，全局 MCP 按服务器归组。其他工具优先匹配自定义组。
  * 关闭 discovery 时只使用自定义 sources 的第一个匹配组。
  *
  * @param {string[]} servers 已配置但可能没有工具的 MCP 服务器名；
@@ -101,7 +106,7 @@ export function buildToolIndex(config, names, catalog = [], servers = []) {
     }
     return automatic.get(source.id);
   };
-  const prioritized = (group) => group.kind === 'official' || group.kind === 'mcp';
+  const prioritized = (group) => group.kind === 'core' || group.kind === 'official' || group.kind === 'mcp';
   for (const name of names) {
     const provider = providers.get(name) || null;
     const detected = config.discovery ? providerGroup(provider) : null;
@@ -120,7 +125,7 @@ export function buildToolIndex(config, names, catalog = [], servers = []) {
       owner.set(name, hit.id);
     }
   }
-  const rank = { official: 0, mcp: 1, plugin: 2, unknown: 3 };
+  const rank = { core: 0, official: 1, mcp: 2, plugin: 3, unknown: 4 };
   // 没有工具的服务器也要成组：组的开关同时管理它在系统提示词里的
   // instructions section 与服务器名单中的出现。
   if (config.discovery) {
@@ -151,10 +156,22 @@ export function baselineToolVisible(mode, groupValue) {
   return mode !== 'allow';
 }
 
-export function isToolVisible(mode, groupId, overrides, name) {
+// Older configurations and session snapshots used one switch for every
+// official plugin. Keep it as the default, including for newly loaded ones.
+export function inheritedGroupValue(groupId, groups) {
+  return groupId === CORE_GROUP || groupId?.startsWith('@plugin/@deepseek-ai/') ? groups?.['@official'] : undefined;
+}
+
+export function groupVisible(mode, groupId, groups, provider) {
+  // The first split preview stored per-module settings for built-ins.
+  const moduleRule = groupId === CORE_GROUP && provider ? groups?.[`@plugin/${provider.plugin}`] : undefined;
+  return baselineToolVisible(mode, moduleRule ?? groups?.[groupId] ?? inheritedGroupValue(groupId, groups));
+}
+
+export function isToolVisible(mode, groupId, overrides, name, provider) {
   const value = overrides?.tools?.[name];
   if (value === 'on' || value === 'off') return value === 'on';
-  return baselineToolVisible(mode, overrides?.groups?.[groupId]);
+  return groupVisible(mode, groupId, overrides?.groups, provider);
 }
 
 export function resolveRolePolicy(config, roleId, index) {
@@ -164,7 +181,7 @@ export function resolveRolePolicy(config, roleId, index) {
   const visible = new Set();
   const hidden = new Set();
   for (const [name, id] of index.owner) {
-    (isToolVisible(mode, id, entry, name) ? visible : hidden).add(name);
+    (isToolVisible(mode, id, entry, name, index.providers.get(name)) ? visible : hidden).add(name);
   }
   // An individual tool exception never re-enables a disabled server's prompt.
   const serverPrompts = new Map();

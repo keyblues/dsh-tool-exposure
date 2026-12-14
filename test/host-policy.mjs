@@ -13,6 +13,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as T from './host-api.mjs';
+import { providerFromContext, extensionRows, bundleProvider } from '../providers.js';
 import { sessionPolicyPath } from '../session-policy.js';
 import { removeTestHome } from './isolated-profile.mjs';
 
@@ -86,7 +87,7 @@ check('normalizeConfig: explicit empty sources stays empty (no default resurrect
   eq(config.discovery, false, 'existing manual scope is preserved');
 });
 
-check('automatic groups: real providers determine identity and official tools stay together', () => {
+check('automatic groups: core tools stay together ahead of custom matches', () => {
   const catalog = [
     { name: 'official_looking', provider: { plugin: '@vendor/a', official: false } },
     { name: 'same_prefix_a', provider: { plugin: '@deepseek-ai/dsh-tool-a', official: true } },
@@ -95,11 +96,59 @@ check('automatic groups: real providers determine identity and official tools st
   ];
   const config = T.normalizeConfig({ discovery: true, sources: { all: { match: ['*'] } } });
   const index = T.buildToolIndex(config, catalog.map((tool) => tool.name), catalog);
-  eq(index.groups[0].id, '@official', 'official group first');
-  eq(index.groups[0].tools, ['same_prefix_a', 'same_prefix_b'], 'official providers share a group');
+  eq(index.groups[0].id, '@official/core', 'official group first');
+  eq(index.groups[0].tools, ['same_prefix_a', 'same_prefix_b'], 'core tools');
+  eq(index.groups[1].id, 'all', 'custom tools stay separate');
   eq(index.owner.get('official_looking'), 'all', 'custom grouping');
   eq(index.providers.get('official_looking').plugin, '@vendor/a', 'real provider retained');
-  eq(index.owner.get('same_prefix_a'), '@official', 'wildcard cannot swallow official tools');
+  eq(index.owner.get('same_prefix_a'), '@official/core', 'wildcard cannot swallow official tools');
+});
+
+check('official bundles: use enabled row declarations for unknown extensions and preserve old module rules', () => {
+  const module = '@deepseek-ai/dsh-tool-files';
+  const rows = extensionRows([
+    { name: '@deepseek-ai/new-feature', official: true, enabled: true, rows: [{ rowId: 'optional', moduleName: module }] },
+    { name: '@deepseek-ai/inactive', official: true, enabled: false, rows: [{ rowId: 'core', moduleName: module }] },
+  ]);
+  const provider = (id, name = module) => bundleProvider(providerFromContext({ fiber: { entry: { options: { id, name } } } }), rows);
+  const catalog = [
+    { name: 'read', provider: provider('core') },
+    { name: 'search', provider: provider('optional', '@deepseek-ai/dsh-tool-search') },
+    { name: 'feature', provider: provider('optional') },
+  ];
+  const config = T.normalizeConfig({ roles: {
+    legacy: { groups: { ['@plugin/' + module]: 'off' } },
+    basic: { groups: { '@official/core': 'off' } },
+  } });
+  const index = T.buildToolIndex(config, catalog.map(item => item.name), catalog);
+  eq(index.owner.get('feature'), '@plugin/@deepseek-ai/new-feature', 'newly declared extension');
+  eq([...T.resolveRolePolicy(config, 'legacy', index).hidden], ['read'], 'beta module rule');
+  eq([...T.resolveRolePolicy(config, 'basic', index).hidden], ['read', 'search'], 'base group switch protects extension');
+});
+
+check('official bundles: merge terminal modules, distinguish subagent providers and inherit legacy rules', () => {
+  const row = (name, module, provider) => ({
+    name, provider: providerFromContext({ fiber: { entry: { options: { name: '@deepseek-ai/' + module, config: { provider } } } } }),
+  });
+  const catalog = [
+    row('terminal_open', 'dsh-tool-terminal'), row('user_terminal_read', 'dsh-terminal-panel'),
+    row('renamed_codex', 'dsh-tool-subagent', 'codex'), row('subagent', 'dsh-tool-subagent', 'spawn'),
+    row('cua', 'dsh-cua-windows'), row('ralph', 'dsh-tool-ralph'),
+  ];
+  const terminal = '@plugin/@deepseek-ai/dsh-experimental-terminal-bundle';
+  const codex = '@plugin/@deepseek-ai/dsh-subagent-codex';
+  const config = T.normalizeConfig({ roles: {
+    chat: { groups: { '@official': 'off', [terminal]: 'on' }, tools: { terminal_open: 'off' } },
+    other: { mode: 'allow', groups: { '@official': 'on', [codex]: 'off' } },
+  } });
+  const index = T.buildToolIndex(config, catalog.map(tool => tool.name), catalog);
+  eq(index.groups.find(group => group.id === terminal).tools, ['terminal_open', 'user_terminal_read'], 'one terminal bundle');
+  eq(index.owner.get('renamed_codex'), codex, 'codex provider independent of tool name');
+  eq(index.owner.get('subagent'), '@official/core', 'native subagent');
+  eq(index.owner.get('cua'), '@plugin/@deepseek-ai/dsh-cua-bundle', 'raw CUA');
+  eq(index.owner.get('ralph'), '@plugin/@deepseek-ai/dsh-experimental-ralph-bundle', 'Ralph');
+  eq([...T.resolveRolePolicy(config, 'chat', index).visible], ['user_terminal_read'], 'legacy off plus exceptions');
+  eq([...T.resolveRolePolicy(config, 'other', index).hidden], ['renamed_codex'], 'legacy on plus override');
 });
 
 check('automatic groups: each global MCP server has its own policy', () => {
@@ -117,8 +166,8 @@ check('automatic groups: each global MCP server has its own policy', () => {
     roles: { standard: { groups: { '@official': 'off', '@mcp/ida': 'off' } } },
   });
   const index = T.buildToolIndex(config, catalog.map((tool) => tool.name), catalog);
-  eq(index.groups.map((group) => group.id), ['@official', '@mcp/ida', '@mcp/notes', 'all'], 'group order');
-  eq(index.owner.get('mcp__scoped__lookup'), '@official', 'scoped bridge keeps its provider group');
+  eq(index.groups.map((group) => group.id), ['@official/core', '@mcp/ida', '@mcp/notes', 'all'], 'group order');
+  eq(index.owner.get('mcp__scoped__lookup'), '@official/core', 'scoped bridge keeps its provider group');
   eq(index.owner.get('mcp__fake__lookup'), 'all', 'a tool name alone cannot identify an MCP server');
   eq([...T.resolveRolePolicy(config, 'standard', index).hidden], ['read', 'mcp__ida__lookup', 'mcp__scoped__lookup'], 'independent overrides');
   const manual = T.buildToolIndex({ ...config, discovery: false }, catalog.map((tool) => tool.name), catalog);
@@ -852,7 +901,7 @@ const perRoleInventory = await T.buildInventory(scopedCatalogCtx, T.normalizeCon
 }));
 check('buildInventory: same-named tools in different presets do not corrupt source diagnostics', () => {
   eq(perRoleInventory.diagnostics, [], 'no false missing-group or empty-match warning');
-  eq(perRoleInventory.roleTools.a[0].source, '@official', 'official role source');
+  eq(perRoleInventory.roleTools.a[0].source, '@official/core', 'official role source');
   eq(perRoleInventory.roleTools.b[0].source, 'documents', 'third-party custom group');
   eq(perRoleInventory.sources[0].toolCount, 1, 'custom group matches another preset');
   eq(perRoleInventory.roles.find((role) => role.id === 'a').hidden, 1, 'official policy applied');

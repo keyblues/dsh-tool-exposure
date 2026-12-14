@@ -28,7 +28,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire, registerHooks } from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { copyPluginToProfile, removeTestHome } from './isolated-profile.mjs';
+import { copyPluginToProfile, desktopCuaEntries, removeTestHome } from './isolated-profile.mjs';
 
 const ownFile = fileURLToPath(import.meta.url);
 const project = dirname(dirname(ownFile));
@@ -173,9 +173,11 @@ const transportFor = (file) => ({
   reconnect: { enabled: false },
 });
 
+const cuaEntries = desktopCuaEntries(installed);
 writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify([
   {
     insert: [
+      ...cuaEntries,
       {
         id: 'live-mcp-docs',
         name: '@deepseek-ai/dsh-mcp-client',
@@ -329,6 +331,10 @@ function assertUpstreamPolicy(request) {
   assert.ok(prompt.includes('Fixture Docs instructions'), 'instructions text present by default');
   assert.ok(tools.has('mcp__fixture__docs__lookup'), 'fixture tools present by default');
   assert.ok(tools.has('list_mcp_resources'), 'shared resource tools present by default');
+  if (cuaEntries.length) {
+    assert.ok(tools.has('cua_run_code'), 'CUA program present by default');
+    assert.ok(prompt.includes('cua_run_code'), 'CUA guidance present by default');
+  }
 }
 
 function assertClosedPolicy(request) {
@@ -339,6 +345,8 @@ function assertClosedPolicy(request) {
   assert.ok(!prompt.includes('fixture'), 'no fixture server is mentioned at all');
   assert.ok(!tools.has('mcp__fixture-archive__lookup'), 'no fixture tools remain');
   assert.ok(!tools.has('mcp__fixture__docs__status'), 'no hidden-server tools remain');
+  assert.ok(!tools.has('cua_run_code'), 'no agent-local CUA program remains');
+  assert.ok(!prompt.includes('cua_run_code'), 'no hidden CUA program guidance remains');
   assert.ok(prompt.includes('DeepSeek Harness'), 'the rest of the system prompt is intact');
 }
 
@@ -369,6 +377,7 @@ try {
   const resumed = await runHeadless('resume with default open configuration', ['--session-id', closed.sessionId]);
   assert.equal(resumed.sessionId, closed.sessionId, 'the new process resumes the same session');
   assertClosedPolicy(resumed.request);
+  if (cuaEntries.length) console.log('PASS prompt live: desktop CUA declaration and guidance follow open, closed and restored policies');
   console.log('PASS prompt live: reopening the same session preserves its tools and MCP prompt policy');
 } finally {
   await new Promise((closed) => mock.close(closed));

@@ -1,10 +1,26 @@
 import { ToolsService } from '@deepseek-ai/dsh-tools';
 import { createScope, scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope';
-import { providerFromContext } from './providers.js';
+import { providerFromContext, extensionRows, bundleProvider } from './providers.js';
+import { agentCuaTool, withCua } from './host/cua.js';
+import { APPLIED, readAgentState } from './host/agents.js';
 
 // DSH 0.2 resolves a ToolSet. DSH 0.3 captures a ToolStep from the selected
 // root's getAll(agent). Keep each host's native API and root selection intact.
 const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class extends ToolsService {
+  // DSH 0.3 exempts a scope's own registrations from restrict(). Apply the
+  // local CUA decision before both native and PTC roots read registrations.
+  visible(scope) {
+    const candidates = super.visible(scope);
+    const hidden = readAgentState(scope, APPLIED)?.hiddenCua;
+    if (hidden) candidates.delete(hidden);
+    return candidates;
+  }
+
+  registered(name, scope) {
+    if (readAgentState(scope, APPLIED)?.hiddenCua === name) return undefined;
+    return super.registered(name, scope);
+  }
+
   getAll(scope) {
     if (scope?.ctx && scopeOf(scope.ctx) === scope) {
       this.ctx.emit('dsh-tool-exposure/before-tool-resolution', scope);
@@ -49,6 +65,7 @@ class ToolExposureRegistry extends StepTools {
   // DSH 0.3 owns "registrations" and passes it to native and PTC roots.
   exposureRecords = new Map();
   exposureIncludes = new Map();
+  extensionRows = new Map();
   catalogRevision = 0;
   presetCatalogs = new Map();
 
@@ -77,7 +94,7 @@ class ToolExposureRegistry extends StepTools {
     }, 'tool-exposure: tool registration');
   }
 
-  /** Read inherited registrations before restrictions; an agent's own tools stay exempt. */
+  /** Read inherited registrations before restrictions and before adding local CUA. */
   toolCatalog(scope, captured) {
     const records = new Map();
     for (const layer of [undefined, ...scopeChainOf(scope).slice(1).reverse()]) {
@@ -89,13 +106,15 @@ class ToolExposureRegistry extends StepTools {
     return [...records].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([name, record]) => ({
       name,
       description: typeof record.definition.description === 'string' ? record.definition.description : '',
-      provider: record.provider,
+      provider: bundleProvider(record.provider, this.extensionRows),
     }));
   }
 
   /** Read the exact preset revision inherited by a live agent. */
   agentToolCatalog(agent, captured) {
-    return this.toolCatalog(scopeOf(agent.ctx), captured);
+    const scope = scopeOf(agent.ctx);
+    const inherited = this.toolCatalog(scope, captured);
+    return scope === agent ? withCua(inherited, agentCuaTool(agent.ctx, this, scope)) : inherited;
   }
 
   /** Preset rebinding can change this chain without a new tool registration. */
@@ -140,6 +159,30 @@ export default {
       const previous = ctx.get('tools', false)?.[Symbol.for('cordis.original')];
       if (previous instanceof ToolsService) await previous.ctx.fiber.await();
     }
-    new ToolExposureRegistry(ctx, config);
+    const registry = new ToolExposureRegistry(ctx, config);
+    // Optional on older and headless hosts. Keep bundle I/O off the tool
+    // resolution path and ignore a slow refresh after reload or disposal.
+    ctx.inject(['pluginManager'], owner => {
+      const manager = owner.pluginManager;
+      if (typeof manager.listBundles !== 'function') return;
+      let generation = 0;
+      const refresh = async () => {
+        const current = ++generation;
+        try {
+          const rows = extensionRows(await manager.listBundles());
+          if (generation !== current || (rows.size === registry.extensionRows.size
+            && [...rows].every(([key, bundle]) => registry.extensionRows.get(key) === bundle))) return;
+          registry.extensionRows = rows;
+          registry.catalogRevision++;
+          registry.presetCatalogs.clear();
+          owner.emit('tools/change');
+        } catch (error) {
+          console.warn('[dsh-tool-exposure] Unable to refresh official extensions', error.message);
+        }
+      };
+      owner.effect(() => () => { generation++; });
+      owner.on('plugin-manager/changed', refresh);
+      return refresh();
+    });
   },
 };

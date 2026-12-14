@@ -2,6 +2,22 @@ import { cpSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, 
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
+// Desktop integration only. Load the real provider without invoking any
+// desktop operations. CLI-only installations may omit the platform bundle.
+export function desktopCuaEntries(installed) {
+  if (process.platform !== 'win32' || !process.versions.electron) return [];
+  try {
+    installed.resolve('@deepseek-ai/dsh-cua-windows');
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    return [];
+  }
+  return [
+    { id: 'live-cua-provider', name: '@deepseek-ai/dsh-computer-use' },
+    { id: 'live-cua', name: '@deepseek-ai/dsh-cua-windows', config: { agentPreset: 'ptc' } },
+  ];
+}
+
 /** Install a working-tree snapshot without linking the source into the temporary profile. */
 export function copyPluginToProfile(project, profile) {
   const manifest = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));

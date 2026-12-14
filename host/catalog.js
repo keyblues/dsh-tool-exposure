@@ -1,13 +1,14 @@
 import { buildToolIndex, resolveRolePolicy, roleEntryOf, serverVisibleInView, isObject, MCP_SERVER_NAME, SOURCE_ID_PATTERN } from '../policy.js';
 import { TAG, ROW_ID, optionalService } from './services.js';
 import { configTarget, configVersion, isValidRoleId } from './config.js';
+import { cuaPreview, withCua } from './cua.js';
 
 function sameTool(a, b) {
   if (a === b) return true;
   if (a.name !== b.name || a.description !== b.description) return false;
   const x = a.provider, y = b.provider;
   return x === y || (x?.plugin === y?.plugin && x?.module === y?.module && x?.official === y?.official
-    && x?.mcpServer === y?.mcpServer && x?.baseUrl === y?.baseUrl);
+    && x?.extension === y?.extension && x?.mcpServer === y?.mcpServer && x?.baseUrl === y?.baseUrl);
 }
 
 function inheritedTools(catalog) {
@@ -185,10 +186,10 @@ function makeProviderDisplay(ctx) {
     metadata,
     project(provider) {
       if (!provider) return null;
-      const { plugin, module, official, mcpServer } = provider;
+      const { plugin, module, official, extension, mcpServer } = provider;
       const baseUrl = provider.baseUrl ?? ctx.baseUrl;
       return {
-        plugin, module, official, mcpServer,
+        plugin, module, official, extension, mcpServer,
         packageMeta: lookup(plugin, baseUrl),
         moduleMeta: module !== plugin ? lookup(module, baseUrl) : undefined,
       };
@@ -211,6 +212,7 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   const presets = optionalService(ctx, 'agentPresets');
   const roleCatalogs = new Map();
   const global = globalCatalog ?? [];
+  const preview = cuaPreview(ctx, global);
   if (config.discovery && typeof tools.presetToolCatalog !== 'function') {
     diagnostics.push({ level: 'warn', text: '工具来源跟踪服务尚未加载；当前仅显示全局工具，来源记为未知。请通过插件管理安装完整组合包并重启 DSH。' });
   }
@@ -220,6 +222,7 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
     if (!role.broken && presets && typeof tools.presetToolCatalog === 'function') {
       try {
         catalog = inheritedTools(await tools.presetToolCatalog(presets, role.id));
+        if (preview) catalog = withCua(catalog, preview(role.id));
       } catch (error) {
         role.catalogComplete = false;
         diagnostics.push({ level: 'error', text: `读取角色「${role.id}」的工具失败：${error instanceof Error ? error.message : String(error)}` });
@@ -376,8 +379,10 @@ async function buildEffective(ctx, config, roleId) {
   const role = typeof roleId === 'string' && roleId !== '' ? roleId : null;
   const known = role === null ? false : roles.some((item) => item.id === role);
   const presets = optionalService(ctx, 'agentPresets');
-  if (config.discovery && known && presets && typeof tools.presetToolCatalog === 'function') {
-    catalog = inheritedTools(await tools.presetToolCatalog(presets, role));
+  if (config.discovery && typeof tools.presetToolCatalog === 'function') {
+    const preview = cuaPreview(ctx, catalog);
+    if (known && presets) catalog = inheritedTools(await tools.presetToolCatalog(presets, role));
+    if (preview) catalog = withCua(catalog, preview(role));
   }
   const serverNames = discoverMcpServers(ctx, [catalog]);
   const index = buildToolIndex(config, catalog.map((tool) => tool.name), catalog, serverNames);

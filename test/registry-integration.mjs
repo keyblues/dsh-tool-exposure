@@ -97,7 +97,7 @@ try {
   const index = Host.buildToolIndex(Host.normalizeConfig({}), catalog.map((tool) => tool.name), catalog);
   assert.equal(index.owner.get('read'), '@plugin/dsh-example-notes');
   assert.equal(index.owner.get('same_prefix_calendar'), '@plugin/@vendor/calendar');
-  assert.equal(index.owner.get('same_prefix_official'), '@official');
+  assert.equal(index.owner.get('same_prefix_official'), '@official/core');
   console.log('PASS registry: uses actual registrar identity regardless of tool name prefixes');
 
   const presetA = newScope();
@@ -182,6 +182,33 @@ try {
     await lifecycle.inertia;
     if (pipeline) {
       const { PtcToolRegistry } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-tool-registry-ptc')).href);
+      const computerUse = { providerName: 'dsh-cua' };
+      root.provide('computerUse', computerUse);
+      const preview = await Host.buildInventory(root, policyConfig);
+      assert.equal(preview.roleTools.reviewer.find(t => t.name === 'cua_run_code')?.source, '@plugin/@deepseek-ai/dsh-cua-bundle');
+      assert.ok(!preview.globalTools.some(t => t.name === 'cua_run_code'));
+      assert.ok((await Host.buildEffective(root, policyConfig, 'reviewer')).hidden.includes('cua_run_code'));
+      const { agent: chat } = openAgent(presetA.key);
+      const program = new PtcToolRegistry(chat.ctx, { name: 'cua_run_code', runtime: { language: 'typescript' } });
+      const removeProgram = chat.ctx.tools.include(program);
+      const local = register(chat.ctx, 'dsh-agent-local', 'keep_local');
+      try {
+        const hideCua = Host.normalizeConfig({ roles: {
+          reviewer: { mode: 'open', groups: { '@plugin/@deepseek-ai/dsh-cua-bundle': 'off' } },
+        } });
+        Host.applyAgentPolicy(root, chat, hideCua, { force: true });
+        assert.ok(!(await schemaNames(chat)).includes('cua_run_code'));
+        assert.equal(tools.get('cua_run_code', chat), undefined);
+        assert.ok(tools.get('read', chat), 'disabling CUA leaves the official file tool available');
+        assert.ok(tools.get('keep_local', chat));
+        const exception = Host.normalizeConfig({ roles: { reviewer: { mode: 'allow', tools: { cua_run_code: 'on' } } } });
+        Host.applyAgentPolicy(root, chat, exception, { force: true });
+        assert.deepEqual((await schemaNames(chat)).sort(), ['cua_run_code', 'keep_local']);
+        assert.ok(tools.get('cua_run_code', chat));
+      } finally {
+        await removeProgram();
+        await local.dispose();
+      }
       const { agent: ptcAgent } = openAgent(presetA.key);
       const ptc = new PtcToolRegistry(ptcAgent.ctx, { name: 'run_code', runtime: { language: 'typescript' } });
       const unset = ptcAgent.ctx.tools.setRoot(ptc);
@@ -192,6 +219,18 @@ try {
       });
       const capture = () => pipeline.ToolStep.capture(tools, ptcAgent);
       try {
+        const raw = register(ptcAgent.ctx, '@deepseek-ai/dsh-cua-windows', 'cua');
+        const blocked = capture();
+        assert.deepEqual(blocked.declarations.map(t => t.name), ['run_code']);
+        assert.ok(!ptc.bindings(ptcAgent, blocked).some(tool => tool.name === 'cua'));
+        assert.equal(tools.registrations.get('cua', ptcAgent), undefined);
+        Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig({}), { force: true });
+        assert.ok(ptc.bindings(ptcAgent, capture()).some(tool => tool.name === 'cua'));
+        await raw.dispose();
+        Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig(savedRules), { force: true });
+        computerUse.providerName = undefined;
+        assert.ok(!(await Host.buildEffective(root, policyConfig, 'reviewer')).hidden.includes('cua_run_code'));
+        console.log('PASS registry: CUA preview, native lookup, tool exceptions and PTC bindings follow role rules');
         const first = capture();
         assert.deepEqual(first.declarations.map(t => t.name), ['run_code']);
         const sdk = ptc.renderSdk(first);
@@ -286,7 +325,7 @@ try {
   assert.equal(activeProbes, 0);
   assert.equal(inventory.sources.length, 0);
   assert.equal(inventory.discovery, true);
-  assert.equal(inventory.roleTools.reviewer.find((tool) => tool.name === 'read').source, '@official');
+  assert.equal(inventory.roleTools.reviewer.find((tool) => tool.name === 'read').source, '@official/core');
   assert.equal(inventory.roleTools.other.find((tool) => tool.name === 'read').source, '@plugin/@vendor/other');
   assert.ok(inventory.roleTools.reviewer.some((tool) => tool.name === 'notes_find'));
   assert.ok(!inventory.roleTools.other.some((tool) => tool.name === 'notes_find'));

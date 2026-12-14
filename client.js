@@ -97,6 +97,8 @@ window.__ModuleLoader__.load({
       };
     }
 
+    const CORE_GROUP = '@official/core';
+
     /** Stable automatic group identities are independent of tool names and registration order. */
     function providerGroup(provider) {
       if (provider === null || provider === undefined || typeof provider.plugin !== 'string' || provider.plugin === '') {
@@ -105,12 +107,15 @@ window.__ModuleLoader__.load({
       if (typeof provider.mcpServer === 'string' && MCP_SERVER_NAME.test(provider.mcpServer)) {
         return { id: `@mcp/${provider.mcpServer}`, label: provider.mcpServer, kind: 'mcp' };
       }
-      if (provider.official === true) return { id: '@official', label: 'Official tools', kind: 'official' };
-      return { id: `@plugin/${provider.plugin}`, label: provider.plugin, kind: 'plugin' };
+      const official = provider.official === true;
+      const extension = provider.extension === true
+        || /^@deepseek-ai\/dsh-(?:experimental-|subagent-(?:codex|claude-code)$|timeline$|.+-bundle$)/.test(provider.plugin);
+      if (official && !extension) return { id: CORE_GROUP, label: 'DSH core tools', kind: 'core' };
+      return { id: `@plugin/${provider.plugin}`, label: provider.plugin, kind: official ? 'official' : 'plugin' };
     }
 
     /**
-     * 全局 MCP 按服务器归组，其余官方工具归在一起。其他工具优先匹配自定义组。
+     * 官方基础工具合并，扩展按插件归组，全局 MCP 按服务器归组。其他工具优先匹配自定义组。
      * 关闭 discovery 时只使用自定义 sources 的第一个匹配组。
      *
      * @param {string[]} servers 已配置但可能没有工具的 MCP 服务器名；
@@ -139,7 +144,7 @@ window.__ModuleLoader__.load({
         }
         return automatic.get(source.id);
       };
-      const prioritized = (group) => group.kind === 'official' || group.kind === 'mcp';
+      const prioritized = (group) => group.kind === 'core' || group.kind === 'official' || group.kind === 'mcp';
       for (const name of names) {
         const provider = providers.get(name) || null;
         const detected = config.discovery ? providerGroup(provider) : null;
@@ -158,7 +163,7 @@ window.__ModuleLoader__.load({
           owner.set(name, hit.id);
         }
       }
-      const rank = { official: 0, mcp: 1, plugin: 2, unknown: 3 };
+      const rank = { core: 0, official: 1, mcp: 2, plugin: 3, unknown: 4 };
       // 没有工具的服务器也要成组：组的开关同时管理它在系统提示词里的
       // instructions section 与服务器名单中的出现。
       if (config.discovery) {
@@ -189,10 +194,22 @@ window.__ModuleLoader__.load({
       return mode !== 'allow';
     }
 
-    function isToolVisible(mode, groupId, overrides, name) {
+    // Older configurations and session snapshots used one switch for every
+    // official plugin. Keep it as the default, including for newly loaded ones.
+    function inheritedGroupValue(groupId, groups) {
+      return groupId === CORE_GROUP || groupId?.startsWith('@plugin/@deepseek-ai/') ? groups?.['@official'] : undefined;
+    }
+
+    function groupVisible(mode, groupId, groups, provider) {
+      // The first split preview stored per-module settings for built-ins.
+      const moduleRule = groupId === CORE_GROUP && provider ? groups?.[`@plugin/${provider.plugin}`] : undefined;
+      return baselineToolVisible(mode, moduleRule ?? groups?.[groupId] ?? inheritedGroupValue(groupId, groups));
+    }
+
+    function isToolVisible(mode, groupId, overrides, name, provider) {
       const value = overrides?.tools?.[name];
       if (value === 'on' || value === 'off') return value === 'on';
-      return baselineToolVisible(mode, overrides?.groups?.[groupId]);
+      return groupVisible(mode, groupId, overrides?.groups, provider);
     }
 
     function resolveRolePolicy(config, roleId, index) {
@@ -202,7 +219,7 @@ window.__ModuleLoader__.load({
       const visible = new Set();
       const hidden = new Set();
       for (const [name, id] of index.owner) {
-        (isToolVisible(mode, id, entry, name) ? visible : hidden).add(name);
+        (isToolVisible(mode, id, entry, name, index.providers.get(name)) ? visible : hidden).add(name);
       }
       // An individual tool exception never re-enables a disabled server's prompt.
       const serverPrompts = new Map();
@@ -296,7 +313,14 @@ window.__ModuleLoader__.load({
         modeAllow: 'Allow-list',
         groupsTitle: 'Tool groups',
         globalTools: 'Global tools',
-        officialTools: 'Official tools',
+        coreTools: 'DSH core tools',
+        coreHint: 'Built-in and preset tools',
+        extensions: 'Official extensions',
+        thirdParty: 'Third-party plugins',
+        servers: 'MCP servers',
+        customSection: 'Custom groups',
+        legacyOfficial: 'Your previous rule keeps official plugins {state} by default. Each plugin can be changed independently.',
+        followMode: 'Use role default',
         unknownProvider: 'Unknown provider',
         providerLabel: 'Provided by {plugin}',
         mcpServer: 'MCP server',
@@ -318,13 +342,13 @@ window.__ModuleLoader__.load({
         ungroupedEmpty: 'No ungrouped tool.',
         globalTitle: 'Global',
         discoveryTitle: 'Group by providing plugin',
-        discoveryHint: 'Discover globally shared and inherited preset tools. Official tools stay together; custom groups can organize other tools.',
+        discoveryHint: 'Keep DSH core tools together. Group extensions by plugin and global MCP tools by server.',
         unlistedLabel: 'Roles without their own entry',
         unlistedOpen: 'Unrestricted',
         unlistedClosed: 'No managed tools',
         unlistedHint: 'Applies to roles that have no entry of their own.',
         manageTitle: 'Manage tool groups',
-        manageHint: 'Custom groups match tool names with * and ?. They take priority over detected third-party groups; official tools keep their own group. New groups precede a * fallback.',
+        manageHint: 'Custom groups match tool names with * and ?. They take priority over third-party groups. Official plugins keep separate groups. New groups precede a * fallback.',
         manageAdd: 'Add tool group',
         manageEmpty: 'No custom tool groups.',
         manageLabel: 'Label',
@@ -438,7 +462,14 @@ window.__ModuleLoader__.load({
         modeAllow: '白名单',
         groupsTitle: '工具组',
         globalTools: '全局工具',
-        officialTools: '官方工具',
+        coreTools: 'DSH 基础工具',
+        coreHint: '内置工具与预设工具',
+        extensions: '官方扩展',
+        thirdParty: '第三方插件',
+        servers: 'MCP 服务器',
+        customSection: '自定义分组',
+        legacyOfficial: '沿用旧版设置，官方插件默认{state}。下方可逐个调整。',
+        followMode: '跟随角色默认规则',
         unknownProvider: '来源未知',
         providerLabel: '提供插件：{plugin}',
         mcpServer: 'MCP 服务器',
@@ -460,13 +491,13 @@ window.__ModuleLoader__.load({
         ungroupedEmpty: '没有未归组的工具。',
         globalTitle: '全局',
         discoveryTitle: '按提供插件自动分组',
-        discoveryHint: '读取全局共享与预设继承工具，官方工具集中为一组；自定义分组可整理其他工具。',
+        discoveryHint: '合并 DSH 基础工具，按插件区分扩展，全局 MCP 工具按服务器分组。',
         unlistedLabel: '没有单独配置的角色',
         unlistedOpen: '不限制',
         unlistedClosed: '看不到受管工具',
         unlistedHint: '没有单独条目的角色继承此设置。',
         manageTitle: '管理工具组',
-        manageHint: '自定义组用 * 与 ? 匹配工具名，优先于第三方自动分组；官方工具保留独立分组。新增分组排在 * 兜底组之前。',
+        manageHint: '自定义组用 * 与 ? 匹配工具名，优先于第三方自动分组。每个官方插件保留独立分组。新增分组排在 * 兜底组之前。',
         manageAdd: '添加工具组',
         manageEmpty: '还没有自定义工具组。',
         manageLabel: '名称',
@@ -616,7 +647,7 @@ window.__ModuleLoader__.load({
 
     function groupLabel(id, label) {
       const value = asText(label);
-      if (id === '@official') return t('officialTools');
+      if (id === CORE_GROUP) return t('coreTools');
       if (id === '@unknown') return t('unknownProvider');
       return id === 'global' && value === 'Global tools' ? t('globalTools') : value === '' ? id : value;
     }
@@ -764,14 +795,6 @@ window.__ModuleLoader__.load({
         }
       }
       return { discovery: payload.discovery === true, unlisted: payload.unlisted === 'closed' ? 'closed' : 'open', sources, roles };
-    }
-
-    function groupStateOf(mode, groupId, tools, overrides) {
-      if (!Array.isArray(tools) || tools.length === 0) return 'none';
-      let visible = 0;
-      for (const name of tools) if (isToolVisible(mode, groupId, overrides, name)) visible += 1;
-      if (visible === 0) return 'none';
-      return visible === tools.length ? 'all' : 'partial';
     }
 
     function ensureRoleEntry(draft, roleId) {
@@ -955,6 +978,9 @@ window.__ModuleLoader__.load({
         search: 'M10.5 18a7.5 7.5 0 1 0 0-15 7.5 7.5 0 0 0 0 15m5.5-2 5 5',
         refresh: 'M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.5-1L20 9M4 15l2.4 3A7 7 0 0 0 18 17',
         official: 'M12 3 4 6v6c0 4.5 8 9 8 9s8-4.5 8-9V6l-8-3Zm-4 9 3 3 5-6',
+        core: 'M12 2 2 7l10 5 10-5-10-5Zm-10 10 10 5 10-5M2 17l10 5 10-5',
+        mcp: 'M5 4h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Zm0 10h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2ZM7 7.5h.1M7 17.5h.1',
+        eye: 'M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
         check: 'm5 12 4 4L19 6',
         warning: 'M12 3 2.5 20h19L12 3Zm0 6v4m0 3h.01',
         info: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9-1v5m0-8h.01',
@@ -1179,15 +1205,19 @@ window.__ModuleLoader__.load({
         if (!Array.isArray(tools) || tools.length === 0) return;
         updateDraft((current) => {
           const entry = ensureRoleEntry(current, roleId);
-          const state = groupStateOf(entry.mode, groupId, tools, entry);
-          const desired = state === 'all' ? 'off' : 'on';
-          const baseline = entry.mode === 'allow' ? 'off' : 'on';
+          const providers = catalogs.roles.get(roleId).index.providers;
+          const all = tools.every(name => isToolVisible(entry.mode, groupId, entry, name, providers.get(name)));
+          const desired = all ? 'off' : 'on';
+          const baseline = inheritedGroupValue(groupId, entry.groups) ?? (entry.mode === 'allow' ? 'off' : 'on');
           const groups = { ...entry.groups };
           // 与基线一致时删掉覆盖，避免 off→on 往返留下粘性配置（脏标记也回不去）。
           if (desired === baseline) delete groups[groupId];
           else groups[groupId] = desired;
           const nextTools = { ...entry.tools };
-          for (const name of tools) delete nextTools[name];
+          for (const name of tools) {
+            delete nextTools[name];
+            if (groupId === CORE_GROUP) delete groups['@plugin/' + providers.get(name).plugin];
+          }
           return withRole(current, roleId, { ...entry, groups, tools: nextTools });
         });
       };
@@ -1210,8 +1240,9 @@ window.__ModuleLoader__.load({
       const toggleTool = (roleId, groupId, name) => {
         updateDraft((current) => {
           const entry = ensureRoleEntry(current, roleId);
-          const desired = isToolVisible(entry.mode, groupId, entry, name) ? 'off' : 'on';
-          const baseline = baselineToolVisible(entry.mode, entry.groups[groupId]);
+          const provider = catalogs.roles.get(roleId).index.providers.get(name);
+          const desired = isToolVisible(entry.mode, groupId, entry, name, provider) ? 'off' : 'on';
+          const baseline = groupVisible(entry.mode, groupId, entry.groups, provider);
           const nextTools = { ...entry.tools };
           if ((desired === 'on') === baseline) delete nextTools[name];
           else nextTools[name] = desired;
@@ -1395,7 +1426,11 @@ window.__ModuleLoader__.load({
           // only has a fallback catalog and cannot establish absence.
           if (configured && role.catalogComplete && !role.broken && !matchProblem) {
             const groupIds = new Set(index.groups.map((group) => group.id));
+            for (const [name, id] of index.owner) {
+              if (id === CORE_GROUP) groupIds.add('@plugin/' + index.providers.get(name).plugin);
+            }
             for (const [key, value] of Object.entries(overrides.groups)) {
+              if (key === '@official') continue;
               if (!groupIds.has(key) && (draft.discovery || !key.startsWith('@'))) {
                 inactive.push({ roleId: role.id, field: 'groups', key, value });
               }
@@ -1663,6 +1698,7 @@ window.__ModuleLoader__.load({
             className: 'tx-roleCard',
             'data-active': role.id === selectedRole ? 'true' : undefined,
             'aria-pressed': role.id === selectedRole,
+            title: role.displayDescription || role.id,
             onClick: () => setSelectedRole(role.id),
           },
           h(
@@ -1675,6 +1711,8 @@ window.__ModuleLoader__.load({
           h('code', { className: 'tx-roleId', title: role.id }, role.id),
           h('span', { className: 'tx-roleDesc', title: role.displayDescription || undefined }, role.displayDescription || t('roleNoDescription')),
           h('span', { className: 'tx-roleMeta' }, meta),
+          h('span', { className: 'tx-meter', 'aria-hidden': true },
+            h('span', { style: { width: (100 * roleView.visibleList.length / Math.max(1, roleView.index.managed.length)) + '%' } })),
         );
       });
 
@@ -1700,10 +1738,10 @@ window.__ModuleLoader__.load({
       const query = toolQuery.trim().toLowerCase();
       const filteredGroups = view.index.groups.map((group) => {
         const first = providers.get(group.tools[0]);
-        // The official aggregate can contain several providers and has its own artwork.
-        const provider = group.kind !== 'official' && first
+        const provider = group.kind !== 'core' && group.kind !== 'mcp' && first
           && group.tools.every((name) => providers.get(name)?.plugin === first.plugin) ? first : null;
-        const label = group.kind === 'plugin' && provider ? provider.bundleTitle : groupLabel(group.id, group.label);
+        const label = (group.kind === 'plugin' || group.kind === 'official') && provider
+          ? provider.bundleTitle : groupLabel(group.id, group.label);
         const groupMatch = label.toLowerCase().includes(query);
         const matchingTools = group.tools.filter((name) => {
           const visible = activeView?.visible.has(name) === true;
@@ -1725,17 +1763,29 @@ window.__ModuleLoader__.load({
       }).filter((group) => !filterActive || (group.serverOnly ? group.serverPass : group.matchingTools.length > 0));
       const matchingCount = filteredGroups.reduce((sum, group) => sum + group.matchingTools.length, 0);
       const expandableGroups = filteredGroups.filter((group) => group.matchingTools.length > 0);
-      const hasCollapsedGroup = expandableGroups.some((group) => !group.open);
+      const hasCollapsedGroup = expandableGroups.some((group) =>
+        !group.open || shownExpansion['section:' + (group.kind || 'custom')] === false);
       const hasOpenGroup = filteredGroups.some((group) => group.open);
+      const expandGroups = open => setShownExpansion(current => {
+        const next = { ...current };
+        for (const group of filteredGroups) {
+          next[group.id] = open;
+          if (open) delete next['section:' + (group.kind || 'custom')];
+        }
+        return next;
+      });
       const hasManageableTools = view.index.managed.length > 0 || view.index.groups.some(group => group.kind === 'mcp');
-      const groupRows = filteredGroups.map((group) => {
+      const renderGroup = (group) => {
         const isOpen = group.open;
         const emptyLabel = group.serverOnly
           ? t('mcpPromptOnly')
           : group.match.includes('*') ? t('groupEmpty') : t('groupNoTools');
         let detail;
-        if (group.kind === 'plugin') {
-          detail = group.provider?.plugin === group.label ? '' : group.provider?.plugin;
+        if (group.kind === 'plugin' || group.kind === 'official') {
+          const pkg = group.provider?.plugin;
+          detail = pkg !== group.label ? pkg : '';
+        } else if (group.kind === 'core') {
+          detail = t('coreHint');
         } else if (group.kind === 'mcp') {
           detail = t('mcpServer');
           if (activeView && !group.serverOnly) {
@@ -1777,7 +1827,7 @@ window.__ModuleLoader__.load({
                 onClick: () => toggleExpanded(group.id),
               },
               h('span', { className: 'tx-groupIcon', 'aria-hidden': true },
-                h(Icon, { kind: group.kind === 'official' ? 'official' : 'tools' }),
+                h(Icon, { kind: group.kind }),
                 pluginImage(group.provider?.bundleIcon)),
               h(
                 'span',
@@ -1799,7 +1849,8 @@ window.__ModuleLoader__.load({
             h(
               'span',
               { className: 'tx-groupEnd' },
-              h('span', { className: 'tx-groupState', 'data-state': state }, stateLabel),
+              h('span', { className: 'tx-groupState', 'data-state': state },
+                state === 'partial' ? stateLabel + ' · ' + stats.visible + '/' + stats.total : stateLabel),
               h(Switch, {
                 checked: state === 'all',
                 mixed: state === 'partial',
@@ -1855,12 +1906,30 @@ window.__ModuleLoader__.load({
               )
             : null,
         );
-      });
+      };
 
+      const sections = [
+        ['core', null], ['official', t('extensions')], ['plugin', t('thirdParty')],
+        ['mcp', t('servers')], ['custom', t('customSection')], ['unknown', t('unknownProvider')],
+      ];
+      const groupRows = sections.map(([kind, title]) => {
+        const groups = filteredGroups.filter(group => (group.kind || 'custom') === kind);
+        if (!groups.length) return null;
+        // Category disclosure is independent of both plugin expansion and policy.
+        const key = 'section:' + kind;
+        const open = !title || shownExpansion[key] !== false;
+        return h('section', { key, className: 'tx-category', 'data-kind': kind },
+          title ? h('button', {
+            type: 'button', className: 'tx-categoryHead', 'aria-expanded': open,
+            onClick: () => setShownExpansion(current => ({ ...current, [key]: !open })),
+          }, h(Chevron, { open }), title, h('span', { className: 'tx-categoryCount' }, String(groups.length))) : null,
+          open ? h('div', { className: 'tx-categoryBody' }, groups.map(renderGroup)) : null);
+      });
       const ungrouped = view.index.ungrouped;
 
       const activeName = activeRole === null ? '' : activeRole.displayName;
       const activeMode = activeView === null ? 'open' : activeView.mode;
+      const legacyOfficial = draft.discovery && draft.roles[selectedRole]?.groups?.['@official'];
       const headerStatus = busy === 'save' ? t('saving')
         : busy === 'rescan' ? t('rescanning') : dirty ? t('unsaved') : t('intro');
 
@@ -1870,7 +1939,7 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'tx-headText' },
-            h('h2', { className: 'tx-title' }, t('title')),
+            h('h2', { className: 'tx-title' }, h(Icon, { kind: 'eye' }), t('title')),
             h('p', { className: 'tx-intro', title: headerStatus, 'data-state': dirty && busy === '' ? 'dirty' : undefined }, headerStatus),
           ),
           h(
@@ -1966,6 +2035,7 @@ window.__ModuleLoader__.load({
           : h(
               'section',
               { className: 'tx-section tx-policyCard' },
+              h('div', { className: 'tx-overview' },
               h(
                 'div',
                 { className: 'tx-detailHead' },
@@ -2003,6 +2073,8 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'tx-stat' },
                   h('span', { className: 'tx-statValue' }, String(view.index.groups.length)),
                   h('span', { className: 'tx-statLabel' }, t('statGroups'))),
+                h('span', { className: 'tx-meter', 'aria-hidden': true },
+                  h('span', { style: { width: 100 * activeView.visible.size / Math.max(1, view.index.managed.length) + '%' } })),
               ),
 
               // 基线
@@ -2032,7 +2104,13 @@ window.__ModuleLoader__.load({
               ),
 
               // 工具组
-              h('div', { className: 'tx-subHead' }, t('groupsTitle')),
+              legacyOfficial ? h('div', { className: 'tx-row' },
+                h('div', { className: 'tx-rowDesc' }, fill(t('legacyOfficial'), {
+                  state: t(legacyOfficial === 'on' ? 'toolVisible' : 'toolHidden'),
+                })),
+                h('button', { type: 'button', className: 'tx-btn tx-btnSm', disabled: locked,
+                  onClick: () => removeInactive([{ roleId: activeRole.id, field: 'groups', key: '@official', value: legacyOfficial }]),
+                }, t('followMode'))) : null),
               h('div', { className: 'tx-toolControls' },
                 h('label', { className: 'tx-search' }, h(Icon, { kind: 'search' }),
                   h('input', { type: 'search', value: toolQuery, placeholder: t('toolSearch'), 'aria-label': t('toolSearch'),
@@ -2043,6 +2121,7 @@ window.__ModuleLoader__.load({
                   { value: 'hidden', label: t('filterHidden') },
                 ], onChange: (value) => { setVisibility(value); setFilteredExpanded({}); } }),
                 h('div', { className: 'tx-expandActions' },
+                  h('div', { className: 'tx-subHead' }, t('groupsTitle')),
                   h('div', { className: 'tx-matchSummary' },
                     h('span', { className: 'tx-sectionMeta', role: 'status' },
                       fill(t(filterActive ? 'matchCount' : 'toolCount'), { count: String(matchingCount) })),
@@ -2058,10 +2137,10 @@ window.__ModuleLoader__.load({
                           h('span', { className: 'tx-filterHint', 'aria-hidden': true }, t('filterHint'))),
                         h('span', { className: 'tx-filterPopover' }, t('filterHint')))
                       : null),
-                  h('button', { type: 'button', className: 'tx-btn tx-btnSm', disabled: !hasCollapsedGroup, onClick: () =>
-                    setShownExpansion(Object.fromEntries(expandableGroups.map((group) => [group.id, true]))) }, t('expandAll')),
-                  h('button', { type: 'button', className: 'tx-btn tx-btnSm', disabled: !hasOpenGroup, onClick: () =>
-                    setShownExpansion(Object.fromEntries(filteredGroups.map((group) => [group.id, false]))) }, t('collapseAll'))),
+                  h('button', { type: 'button', className: 'tx-btn tx-btnSm', disabled: !hasCollapsedGroup,
+                    onClick: () => expandGroups(true) }, t('expandAll')),
+                  h('button', { type: 'button', className: 'tx-btn tx-btnSm', disabled: !hasOpenGroup,
+                    onClick: () => expandGroups(false) }, t('collapseAll'))),
               ),
               !hasManageableTools ? h('p', { className: 'tx-empty' }, t('noGlobalTools')) : null,
               h('div', { className: 'tx-groups' }, groupRows),
@@ -2441,7 +2520,7 @@ window.__ModuleLoader__.load({
     /* ------------------------------------------------------------------ */
 
     const CSS = `
-.tx-shell{--tx-page-inset:clamp(24px,4vw,48px);--tx-content-width:960px;box-sizing:border-box;position:relative;container:tool-exposure / inline-size;width:100%;height:100%;min-width:0;min-height:0;display:flex;flex-direction:column;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:14px;line-height:22px}
+.tx-shell{--tx-page-inset:clamp(16px,3.6vw,48px);--tx-content-width:1100px;--tx-accent:var(--dsw-alias-state-business-primary);--tx-tint:color-mix(in srgb,var(--tx-accent) 7%,var(--dsw-alias-bg-base));--tx-border:var(--dsw-alias-border-l2);box-sizing:border-box;position:relative;container:tool-exposure / inline-size;width:100%;height:100%;min-width:0;min-height:0;display:flex;flex-direction:column;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-base);font-size:14px;line-height:22px}
 .tx-topbar{box-sizing:border-box;display:flex;align-items:center;gap:12px;flex:none;width:100%;max-width:calc(var(--tx-content-width) + 2 * var(--tx-page-inset));margin-inline:auto;min-height:40px;padding:10px var(--tx-page-inset) 0}
 .tx-back{color:var(--dsw-alias-label-secondary);margin-inline-start:-8px}
 .tx-draftHint{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
@@ -2462,27 +2541,27 @@ window.__ModuleLoader__.load({
   clip-path: inset(50%);
   white-space: nowrap;
 }
-.tx-page{box-sizing:border-box;width:100%;min-width:0;min-height:0;flex:1;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:32px var(--tx-page-inset) 48px;display:flex;flex-direction:column;align-items:center;gap:32px}
+.tx-page{box-sizing:border-box;width:100%;min-width:0;min-height:0;flex:1;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:20px var(--tx-page-inset) 48px;display:flex;flex-direction:column;align-items:center;gap:32px}
 .tx-page>*{flex:none;width:100%;max-width:var(--tx-content-width)}
 .tx-inactive{box-sizing:border-box;padding:10px 14px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px}
 .tx-inactive summary{cursor:pointer;font-weight:500}
 .tx-inactiveRow{display:flex;align-items:center;justify-content:space-between;gap:12px;overflow-wrap:anywhere;padding:6px 0;border-top:.5px solid var(--dsw-alias-border-l1)}
 .tx-inactive>.tx-btn{margin-top:8px}
-.tx-workspace{display:grid;grid-template-columns:224px minmax(0,1fr);gap:40px;align-items:start;width:100%;min-width:0}
-.tx-rolePanel{position:sticky;top:0;box-sizing:border-box;max-height:calc(100dvh - 200px);overflow:hidden;gap:16px;padding:0}
+.tx-workspace{display:grid;grid-template-columns:232px minmax(0,1fr);gap:32px;align-items:start;width:100%;min-width:0}
+.tx-rolePanel{position:sticky;top:0;box-sizing:border-box;max-height:calc(100dvh - 168px);overflow:hidden;gap:12px;padding:4px 16px 4px 0;border-inline-end:1px solid var(--tx-border)}
 .tx-editor{display:flex;flex-direction:column;gap:32px;min-width:0}
-.tx-policyCard{box-sizing:border-box;padding:0;gap:16px}
+.tx-section.tx-policyCard{box-sizing:border-box;padding:0;gap:12px}
 .tx-icon{flex:none;display:block}
 .tx-search{box-sizing:border-box;display:flex;flex:none;align-items:center;gap:8px;min-width:0;height:36px;padding:0 10px;border:.5px solid var(--dsw-alias-border-l3);border-radius:12px;background:transparent;color:var(--dsw-alias-label-tertiary);transition:border-color .15s}
 .tx-search:focus-within{border-color:var(--dsw-alias-state-business-primary)}
 .tx-search>.tx-icon{width:14px;height:14px}
 .tx-search input{font:inherit;font-size:14px;line-height:22px;min-width:0;width:100%;height:100%;padding:0;border:0;outline:none;background:transparent;color:var(--dsw-alias-label-primary)}
 .tx-search input::placeholder{color:var(--dsw-alias-label-caption)}
-.tx-stats{display:flex;flex-wrap:wrap;align-items:center;gap:8px 24px}
+.tx-stats{display:flex;flex-wrap:wrap;align-items:center;gap:6px 20px;margin:12px 0}
 .tx-stat{display:flex;align-items:baseline;gap:6px;min-width:0}
-.tx-statValue{font-size:13px;font-weight:500;line-height:20px;font-variant-numeric:tabular-nums}
+.tx-statValue{font-size:20px;font-weight:600;line-height:26px;font-variant-numeric:tabular-nums}
 .tx-statLabel{font-size:12px;color:var(--dsw-alias-label-tertiary)}
-.tx-toolControls{display:grid;grid-template-columns:minmax(160px,1fr) auto;gap:10px;align-items:center}
+.tx-toolControls{position:sticky;top:-20px;z-index:1;padding:12px 0 6px;background:var(--dsw-alias-bg-base);display:grid;grid-template-columns:minmax(160px,1fr) auto;gap:10px;align-items:center}
 .tx-expandActions{position:relative;grid-column:1/-1;display:flex;align-items:center;gap:4px;flex-wrap:wrap}
 .tx-matchSummary{display:flex;align-items:center;gap:10px;flex:1 1 8rem;min-width:0;white-space:nowrap}
 .tx-matchSummary>.tx-sectionMeta{flex:none}
@@ -2501,18 +2580,19 @@ window.__ModuleLoader__.load({
 .tx-advanced[open]>.tx-advancedSummary .tx-chevron{transform:rotate(90deg)}
 .tx-advanced>.tx-section{margin-bottom:18px}
 .tx-state{color:var(--dsw-alias-label-tertiary);margin:0;padding:24px 0}
-.tx-head{box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:16px;flex:none;width:100%;max-width:calc(var(--tx-content-width) + 2 * var(--tx-page-inset));margin-inline:auto;padding:28px var(--tx-page-inset) 0}
+.tx-head{box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:16px;flex:none;width:100%;max-width:calc(var(--tx-content-width) + 2 * var(--tx-page-inset));margin-inline:auto;padding:20px var(--tx-page-inset) 15px;border-bottom:1px solid var(--tx-border)}
+.tx-title>.tx-icon{color:var(--tx-accent);width:23px;height:23px}
 .tx-headText{min-width:0;display:flex;flex-direction:column;gap:4px}
-.tx-title{margin:0;font-size:20px;font-weight:500;line-height:28px}
+.tx-title{display:flex;align-items:center;gap:9px;margin:0;font-size:21px;font-weight:600;line-height:28px}
 .tx-intro{margin:0;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tx-intro[data-state=dirty]{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary))}
-.tx-toolbar{display:flex;align-items:center;gap:8px 16px;flex-wrap:wrap;justify-content:flex-end;min-width:0;white-space:nowrap}
+.tx-toolbar{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;justify-content:flex-end;min-width:0;white-space:nowrap}
 .tx-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:4px;height:32px;padding:0 12px;border:none;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
 .tx-toolbar .tx-btn>.tx-icon{width:13px;height:13px}
 .tx-toolbar .tx-btn[aria-busy=true]>.tx-icon{animation:tx-spin .85s linear infinite}
 .tx-btn:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active)}
 .tx-btn:disabled{opacity:.4;cursor:not-allowed}
-.tx-btn:focus-visible,.tx-segBtn:focus-visible,.tx-switch:focus-visible,.tx-roleCard:focus-visible,.tx-groupMain:focus-visible,.tx-disclosure:focus-visible,.tx-advancedSummary:focus-visible,.tx-noticeDismiss:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
+.tx-categoryHead:focus-visible,.tx-btn:focus-visible,.tx-segBtn:focus-visible,.tx-switch:focus-visible,.tx-roleCard:focus-visible,.tx-groupMain:focus-visible,.tx-disclosure:focus-visible,.tx-advancedSummary:focus-visible,.tx-noticeDismiss:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:2px}
 .tx-btnSm{height:28px;padding:0 10px;font-size:12px;line-height:18px;border-radius:var(--dsw-radius-sm)}
 .tx-btnPrimary{background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-foreground)}
 .tx-btnOutline{border:.5px solid transparent;box-shadow:inset 0 0 0 var(--dsh-hairline-width,.5px) var(--dsh-button-outline-color,var(--dsw-alias-border-l3))}
@@ -2549,6 +2629,24 @@ window.__ModuleLoader__.load({
 .tx-warnTitle{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary));font-size:12px;font-weight:600;line-height:18px}
 .tx-warnList{margin:0;padding-left:16px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px}
 .tx-section{display:flex;flex-direction:column;gap:10px;min-width:0}
+.tx-overview{padding:16px 20px;border-radius:16px;border:1px solid var(--tx-border);background:linear-gradient(115deg,var(--tx-tint),var(--dsw-alias-bg-base) 75%)}
+.tx-overview>.tx-row{gap:12px;border-bottom:none;border-top:1px solid var(--tx-border);padding:12px 0 0}
+.tx-overview>.tx-row+.tx-row{margin-top:10px}
+.tx-overview .tx-roleId{padding:1px 7px;background:var(--dsw-alias-bg-module-platform);border-radius:5px}
+.tx-meter{display:block;overflow:hidden;border-radius:6px;height:4px;width:100%;background:var(--dsw-alias-border-l2)}
+.tx-meter>span{display:block;height:100%;border-radius:inherit;background:var(--tx-accent)}
+.tx-roleCard .tx-meter{margin-top:5px;height:3px}
+.tx-roleCard:not([data-active]) .tx-meter>span{background:var(--dsw-alias-label-tertiary)}
+.tx-roleCard .tx-roleDesc{display:none}
+.tx-roleCard .tx-roleId{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;width:100%}
+.tx-stats .tx-meter{height:6px;flex:1 1 80px}
+.tx-category{display:flex;flex-direction:column;gap:7px;min-width:0}
+.tx-categoryHead{display:flex;align-items:center;gap:7px;appearance:none;cursor:pointer;color:var(--dsw-alias-label-secondary);border:0;background:none;font:inherit;font-size:13px;font-weight:600;padding:2px 0;text-align:start}
+.tx-categoryHead:hover{color:var(--dsw-alias-label-primary)}
+.tx-categoryCount{min-width:18px;padding:0 3px;border-radius:6px;font-size:11px;line-height:18px;font-variant-numeric:tabular-nums;background:var(--dsw-alias-bg-module-platform);text-align:center}
+.tx-categoryBody{border-radius:14px;overflow:hidden;border:1px solid var(--tx-border)}
+.tx-categoryBody>.tx-toolGroup+.tx-toolGroup{border-top:1px solid var(--tx-border)}
+.tx-toolGroup[data-open=true]>.tx-groupRow{background:var(--tx-tint)}
 .tx-sectionLast{padding-top:4px}
 .tx-sectionHead{display:flex;align-items:center;gap:8px}
 .tx-sectionTitle{margin:0;font-size:14px;font-weight:500;line-height:22px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -2556,13 +2654,13 @@ window.__ModuleLoader__.load({
 .tx-sectionIntro{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
 .tx-detailHead{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .tx-roleIdentity{display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap}
-.tx-roleIdentity>.tx-sectionTitle{font-size:14px;line-height:20px}
+.tx-roleIdentity>.tx-sectionTitle{font-size:18px;font-weight:600;line-height:26px}
 .tx-roleSummary,.tx-roleDesc{color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tx-roleSummary{margin:-8px 0 0}
+.tx-roleSummary{margin:3px 0 0;color:var(--dsw-alias-label-secondary)}
 .tx-roleId{font-family:var(--ds-font-family-code,ui-monospace,Consolas,monospace);font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);overflow-wrap:anywhere}
 .tx-detailActions{display:flex;align-items:center;gap:8px;flex:none}
 .tx-detailActions>[data-unavailable=true]{visibility:hidden}
-.tx-subHead{color:var(--dsw-alias-label-primary);font-size:14px;font-weight:500;line-height:22px;margin-top:8px}
+.tx-subHead{font-size:14px;font-weight:600;line-height:22px;margin-inline-end:4px}
 .tx-roleGrid {
   /* Keep an 8px drag target around a 4px visible thumb. */
   --dsh-scrollbar-width: 8px;
@@ -2579,11 +2677,12 @@ window.__ModuleLoader__.load({
     --dsh-scrollbar-thumb: transparent;
   }
 }
-.tx-roleCard{appearance:none;font:inherit;text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:5px;min-width:0;padding:12px;border:0;border-radius:var(--dsw-radius-lg,10px);background:transparent;color:var(--dsw-alias-label-primary)}
-.tx-roleCard[data-active=true]{background:var(--dsw-alias-bg-module-platform,var(--dsw-alias-bg-layer-2))}
+.tx-roleCard{appearance:none;font:inherit;text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:3px;min-width:0;padding:10px 12px;border:1px solid transparent;border-radius:var(--dsw-radius-lg,10px);background:transparent;color:var(--dsw-alias-label-primary)}
+.tx-roleCard[data-active=true]{background:var(--tx-tint);border-color:color-mix(in srgb,var(--tx-accent) 22%,transparent)}
+.tx-roleCard[data-active=true] .tx-roleName,.tx-stat[data-tone=visible] .tx-statValue{color:var(--tx-accent);font-weight:600}
 .tx-roleHead{display:flex;align-items:center;gap:6px;min-width:0;flex-wrap:wrap}
 .tx-roleName{font-size:14px;font-weight:500;line-height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-.tx-roleMeta{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px;margin-top:2px}
+.tx-roleMeta{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;margin-top:2px}
 .tx-tag{display:inline-flex;align-items:center;flex:none;border-radius:999px;corner-shape:round;background:var(--dsw-alias-bg-module-platform);color:var(--dsw-alias-label-secondary);font-size:11px;font-weight:500;line-height:17px;padding:1px 8px;white-space:nowrap}
 .tx-tagDanger{background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 12%, transparent);color:var(--dsw-alias-label-error,var(--dsw-alias-state-error-primary))}
 .tx-row{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:20px 0;border-bottom:.5px solid var(--dsw-alias-border-l2)}
@@ -2596,23 +2695,23 @@ window.__ModuleLoader__.load({
 .tx-segBtn{appearance:none;position:relative;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:4px;font:inherit;font-size:14px;font-weight:400;line-height:20px;height:30px;padding:0 12px;border:0;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;white-space:nowrap;transition:color 180ms ease}
 .tx-segBtn[data-active=true]{color:var(--dsw-alias-label-primary);font-weight:500}
 .tx-segBtn:disabled{opacity:.5;cursor:default}
-.tx-groups{display:flex;flex-direction:column;gap:2px;min-width:0}
+.tx-groups{display:flex;flex-direction:column;gap:14px;min-width:0}
 .tx-toolGroup{min-width:0}
-.tx-groupRow{display:flex;align-items:center;gap:12px;padding:0 8px;margin-inline:-8px;min-width:0;border-radius:var(--dsw-radius-xl)}
-.tx-groupIcon{display:grid;place-items:center;flex:none;box-sizing:content-box;width:48px;height:48px;border:.5px solid var(--dsw-alias-border-l3);border-radius:var(--dsw-radius-lg);color:var(--dsw-alias-label-secondary)}
+.tx-groupRow{display:flex;align-items:center;gap:12px;padding:0 16px;min-width:0}
+.tx-groupIcon{display:grid;place-items:center;flex:none;box-sizing:content-box;width:36px;height:36px;background:var(--dsw-alias-bg-module-platform);border:1px solid var(--tx-border);border-radius:var(--dsw-radius-lg);color:var(--dsw-alias-label-secondary)}
 .tx-groupIcon>.tx-icon{width:22px;height:22px}
 .tx-pluginImage{display:block;object-fit:contain;border-radius:var(--dsw-radius-sm)}
 .tx-pluginImage[hidden]{display:none}
 .tx-groupIcon>.tx-icon,.tx-groupIcon>.tx-pluginImage{grid-area:1/1}
-.tx-groupIcon>.tx-pluginImage{width:75%;height:75%}
+.tx-groupIcon>.tx-pluginImage{width:82%;height:82%}
 .tx-groupIcon:has(>.tx-pluginImage:not([hidden]))>.tx-icon{visibility:hidden}
-.tx-toolGroup[data-kind=official] .tx-groupIcon{color:var(--dsw-alias-state-business-primary)}
-.tx-groupMain{appearance:none;font:inherit;text-align:left;cursor:pointer;display:flex;align-items:center;gap:14px;min-width:0;flex:1;padding:8px 0;background:transparent;border:none;color:var(--dsw-alias-label-primary);border-radius:var(--dsw-radius-sm)}
+.tx-toolGroup:is([data-kind=core],[data-kind=official]) .tx-groupIcon{color:var(--tx-accent);background:var(--tx-tint)}
+.tx-groupMain{appearance:none;font:inherit;text-align:left;cursor:pointer;display:flex;align-items:center;gap:12px;min-width:0;flex:1;padding:10px 0;background:transparent;border:none;color:var(--dsw-alias-label-primary);border-radius:var(--dsw-radius-sm)}
 .tx-chevron{flex:none;color:var(--dsw-alias-label-tertiary);transition:transform .16s}
 .tx-chevron[data-open=true]{transform:rotate(90deg)}
-.tx-groupText{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+.tx-groupText{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
 .tx-groupName{font-size:14px;line-height:20px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tx-groupMeta{display:flex;align-items:center;gap:6px;color:var(--dsw-alias-label-tertiary);font-size:13px;line-height:18px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tx-groupMeta{display:flex;align-items:center;gap:6px;color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tx-groupSource{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .tx-groupCount,.tx-dot{flex:none}
 .tx-dot{opacity:.6}
@@ -2620,8 +2719,8 @@ window.__ModuleLoader__.load({
 .tx-groupEnd{display:flex;align-items:center;gap:10px;flex:none}
 .tx-groupState{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px;white-space:nowrap}
 .tx-groupState[data-state=partial]{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary))}
-.tx-groupState[data-state=all]{color:var(--dsw-alias-label-secondary)}
-.tx-toolList{display:flex;flex-direction:column;margin:0 0 8px 63px}
+.tx-groupState[data-state=all]{color:var(--tx-accent)}
+.tx-toolList{display:flex;flex-direction:column;padding:0 16px 0 66px;border-top:1px solid var(--tx-border);background:color-mix(in srgb,var(--dsw-alias-bg-module-platform) 48%,transparent)}
 .tx-toolRow{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 0;border-top:.5px solid var(--dsw-alias-border-l2)}
 .tx-toolRow:first-child{border-top:none}
 .tx-toolText{display:flex;flex-direction:column;gap:1px;min-width:0}
@@ -2632,7 +2731,7 @@ window.__ModuleLoader__.load({
 .tx-toolProvider>.tx-toolDesc{display:block;white-space:nowrap;text-overflow:ellipsis}
 .tx-toolEmpty{padding:10px 0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
 .tx-switch{box-sizing:border-box;position:relative;flex:0 0 auto;width:36px;height:20px;padding:2px;border:0;border-radius:999px;corner-shape:round;background:var(--dsw-alias-border-l3);cursor:pointer}
-.tx-switch[aria-checked=true]{background:var(--dsw-alias-brand-primary)}
+.tx-switch[aria-checked=true]{background:var(--tx-accent)}
 .tx-switch[data-mixed=true]{background:var(--dsw-alias-state-warn-primary)}
 .tx-switch:disabled{cursor:default;opacity:.5}
 .tx-switchThumb{display:block;width:16px;height:16px;border-radius:50%;corner-shape:round;background:var(--dsw-alias-label-primary-foreground);transition:transform 120ms ease}
@@ -2668,12 +2767,29 @@ window.__ModuleLoader__.load({
 .tx-errorTitle{font-size:14px;font-weight:500;line-height:20px;color:var(--dsw-alias-state-error-primary)}
 .tx-errorText{color:var(--dsw-alias-label-secondary);font-size:12px;line-height:18px;overflow-wrap:anywhere}
 .tx-errorHint{margin:0;color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:18px}
-@container tool-exposure (max-width:980px){.tx-workspace{grid-template-columns:minmax(0,1fr);gap:28px}.tx-rolePanel{position:static;max-height:none}.tx-roleGrid{display:flex;overflow-x:auto;scroll-snap-type:x proximity;padding-bottom:6px}.tx-roleCard{flex:0 0 224px;scroll-snap-align:start}}
+@container tool-exposure (max-width:820px){
+  .tx-workspace{grid-template-columns:minmax(0,1fr);gap:14px}
+  .tx-rolePanel.tx-section{position:static;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;max-height:none;border:0;padding:0}
+  .tx-rolePanel .tx-search{height:32px;justify-self:end;max-width:100%}
+  .tx-roleGrid{grid-column:1/-1;display:flex;overflow-x:auto;scroll-snap-type:x proximity;padding-bottom:4px}
+  .tx-roleGrid .tx-roleCard{flex:0 0 166px;scroll-snap-align:start;padding:7px 10px}
+  .tx-roleCard .tx-roleId{display:none}
+  .tx-roleCard .tx-meter{margin-top:2px}
+  .tx-roleMeta{font-size:11px}
+}
 html[data-platform=darwin] .tx-head{padding-top:calc(28px + var(--dsh-frame-top-clearance,0px))}
 html[data-platform=darwin] .tx-topbar{padding-top:calc(10px + var(--dsh-frame-top-clearance,0px))}
 @media (max-width:767px){.tx-shell{--tx-page-inset:20px}}
-@container tool-exposure (max-width:620px){.tx-filterHint{display:none}}
-@container tool-exposure (max-width:620px){.tx-head{grid-template-columns:minmax(0,1fr);padding-bottom:24px}.tx-page{padding-top:0}.tx-workspace{gap:24px}.tx-roleCard{flex-basis:208px}.tx-roleIdentity{gap:4px 10px}.tx-stats{gap:6px 16px}.tx-toolControls{grid-template-columns:minmax(0,1fr)}.tx-toolControls>.tx-seg{justify-content:stretch}.tx-toolControls .tx-segBtn{flex:1}.tx-row{align-items:flex-start;flex-wrap:wrap;gap:12px}.tx-detailHead{flex-wrap:wrap}.tx-groupEnd{gap:6px}.tx-groupState{display:none}.tx-groupRow{gap:8px}.tx-groupIcon{width:36px;height:36px}.tx-groupIcon>.tx-icon{width:18px;height:18px}.tx-groupMain{gap:12px}.tx-groupMeta{font-size:11px;gap:4px}.tx-toolList{margin-inline-start:48px}.tx-draftHint{display:none}.tx-effective{grid-template-columns:1fr}.tx-manageRow,.tx-addGrid{grid-template-columns:1fr}.tx-manageFoot{justify-content:flex-start}.tx-rename{flex-wrap:wrap}.tx-chip{max-width:100%;box-sizing:border-box}}
+@container tool-exposure (max-width:620px){
+  .tx-filterHint,.tx-overview .tx-rowText .tx-rowDesc{display:none}
+  .tx-overview .tx-row{gap:6px;align-items:center}
+  .tx-overview .tx-stats{margin:8px 0;gap:5px 12px}
+  .tx-statValue{font-size:17px}
+  .tx-overview .tx-roleSummary{margin-top:0}
+  .tx-workspace .tx-toolControls{padding-top:0;gap:7px}
+  .tx-workspace .tx-segBtn{padding-inline:8px;font-size:13px}
+}
+@container tool-exposure (max-width:620px){.tx-head{grid-template-columns:minmax(0,1fr);gap:8px;padding-bottom:10px}.tx-page{padding-top:12px}.tx-toolbar{justify-content:flex-start;gap:6px}.tx-toolbar .tx-btn{padding-inline:7px}.tx-toolControls{position:static}.tx-overview{padding:12px}.tx-expandActions{row-gap:0}.tx-subHead{display:none}.tx-workspace{gap:24px}.tx-roleCard{flex-basis:208px}.tx-roleIdentity{gap:4px 10px}.tx-stats{gap:6px 16px}.tx-toolControls{grid-template-columns:minmax(0,1fr)}.tx-toolControls>.tx-seg{justify-content:stretch}.tx-toolControls .tx-segBtn{flex:1}.tx-row{align-items:flex-start;flex-wrap:wrap;gap:12px}.tx-detailHead{flex-wrap:wrap}.tx-groupEnd{gap:6px}.tx-groupState{display:none}.tx-groupRow{gap:8px}.tx-groupIcon{width:36px;height:36px}.tx-groupIcon>.tx-icon{width:18px;height:18px}.tx-groupMain{gap:12px}.tx-groupMeta{font-size:11px;gap:4px}.tx-toolList{padding-inline:12px}.tx-groupRow{padding-inline:10px}.tx-draftHint{display:none}.tx-effective{grid-template-columns:1fr}.tx-manageRow,.tx-addGrid{grid-template-columns:1fr}.tx-manageFoot{justify-content:flex-start}.tx-rename{flex-wrap:wrap}.tx-chip{max-width:100%;box-sizing:border-box}}
 @media (hover:hover){.tx-btn:hover:not(:disabled),.tx-groupRow:hover,.tx-roleCard:hover:not([data-active=true]){background:var(--dsw-alias-interactive-bg-hover)}.tx-btnPrimary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}.tx-segBtn:hover:not(:disabled){color:var(--dsw-alias-label-primary)}.tx-search:hover:not(:focus-within){border-color:var(--dsw-alias-border-l2)}}
 @media (pointer:coarse){.tx-search input,.tx-input{font-size:16px}.tx-btn{min-height:38px}}
 @media (prefers-reduced-motion:reduce){.tx-roleCard,.tx-chevron,.tx-switchThumb,.tx-segIndicator,.tx-segBtn{transition:none}.tx-notice,.tx-toolbar .tx-btn[aria-busy=true]>.tx-icon{animation:none}}

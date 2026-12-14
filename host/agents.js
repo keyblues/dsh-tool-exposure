@@ -194,7 +194,11 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   // 自动发现覆盖所有继承工具。用 allow 让晚注册的工具在重算前保持隐藏。
   // 手工分组保留未匹配工具的宿主可见性，继续使用 deny。
   const allow = snapshot.config.discovery && policy.mode === 'allow';
-  const mask = [...(allow ? policy.visible : policy.hidden)];
+  // Only inherited names are valid in a DSH allow list. A deny list can
+  // include the local name and protects any inherited fallback of that name.
+  const localCua = catalog.find(tool => tool.agentLocal)?.name;
+  const hiddenCua = policy.hidden.has(localCua) ? localCua : undefined;
+  const mask = allow ? [...policy.visible].filter(name => name !== localCua) : [...policy.hidden];
   const signature = (roleId ?? '') + '|' + (allow ? 'allow:' : '') + mask.join(',');
   const replaceMask = !sameRegistry || previous.roleId !== roleId || previous.signature !== signature;
   let dispose = previous?.dispose ?? null;
@@ -222,7 +226,9 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
       /* 旧作用域可能已经销毁 */
     }
   }
-  setAgentState(agent, APPLIED, { signature, roleId, dispose, registry, revision, stamp, scopeChain, config: snapshot.config });
+  setAgentState(agent, APPLIED, { signature, roleId, dispose, registry, revision, stamp, scopeChain, config: snapshot.config, hiddenCua });
+  // With agentPreset: false CUA registers the raw tool globally.
+  policy.hideCuaPrompt = policy.hidden.has(localCua ?? 'cua');
   setAgentState(agent, POLICY_VIEW, policy);
   if (force) {
     setAgentState(agent, POLICY_SNAPSHOT, snapshot);

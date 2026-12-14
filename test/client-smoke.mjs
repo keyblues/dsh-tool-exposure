@@ -614,7 +614,7 @@ async function mountInventory(payload) {
 const automaticCatalogs = {
   reviewer: [
     { name: 'read', description: 'Read documents', provider: { plugin: '@deepseek-ai/dsh-tool-files', official: true } },
-    { name: 'write', description: 'Write documents', provider: { plugin: '@deepseek-ai/dsh-tool-edit', official: true } },
+    { name: 'write', description: 'Write documents', provider: { plugin: '@deepseek-ai/dsh-tool-files', official: true } },
     { name: 'same_prefix_a', description: 'Notes', provider: { plugin: '@vendor/notes', official: false } },
     { name: 'same_prefix_b', description: 'Calendar', provider: { plugin: '@vendor/calendar', official: false } },
     { name: 'unattributed', description: 'No Loader identity', provider: null },
@@ -651,7 +651,7 @@ function lastSavedDraft() {
 await mountInventory(await automaticInventory(automaticCatalogs));
 check('automatic: one official group, distinct actual plugins, and an honest unknown group', () => {
   const names = groupNames();
-  if (JSON.stringify(names) !== JSON.stringify(['官方工具', '@vendor/calendar', '@vendor/notes', '来源未知'])) {
+  if (JSON.stringify(names) !== JSON.stringify(['DSH 基础工具', '@vendor/calendar', '@vendor/notes', '来源未知'])) {
     throw new Error('wrong automatic groups: ' + JSON.stringify(names));
   }
   if (currentSaveButton().props.disabled !== true) throw new Error('fresh installation should not be dirty');
@@ -660,7 +660,7 @@ check('automatic: one official group, distinct actual plugins, and an honest unk
   if (!texts().some((text) => text.includes('可见 1/1'))) throw new Error('other role count wrong');
 });
 for (let i = 0; i < 2; i += 1) {
-  click(namedSwitch('官方工具 ·'));
+  click(namedSwitch('DSH 基础工具 ·'));
   renderOnce();
 }
 check('automatic: toggling an inherited group twice keeps global inheritance and a clean draft', () => {
@@ -674,11 +674,11 @@ renderOnce();
 check('automatic: official tool rows show their individual providing plugins', () => {
   const list = texts();
   if (!list.includes('read') || !list.includes('write')) throw new Error('official tools missing');
-  for (const label of ['提供插件：@deepseek-ai/dsh-tool-files', '提供插件：@deepseek-ai/dsh-tool-edit']) {
+  for (const label of ['提供插件：@deepseek-ai/dsh-tool-files']) {
     if (!list.includes(label)) throw new Error('missing source label: ' + label);
   }
 });
-click(namedSwitch('官方工具 ·'));
+click(namedSwitch('DSH 基础工具 ·'));
 renderOnce();
 const otherCard = nodesBy((node) => hasClass(node, 'tx-roleCard'))[1];
 click(otherCard);
@@ -695,7 +695,7 @@ check('automatic: save persists stable group policies without freezing discovere
   const body = lastSavedDraft();
   if (body.discovery !== true) throw new Error('discovery flag missing');
   if (Object.keys(body.sources).length !== 0) throw new Error('automatic groups must not become custom sources');
-  if (body.roles.reviewer.groups['@official'] !== 'off') throw new Error('official group policy lost');
+  if (body.roles.reviewer.groups['@official/core'] !== 'off') throw new Error('official group policy lost');
   if (body.roles.researcher !== undefined) throw new Error('untouched preset policy materialized');
 });
 
@@ -716,7 +716,7 @@ function addCustomGroup(id, label, pattern) {
 }
 addCustomGroup('all', '自定义全部', '*');
 check('automatic: a custom wildcard keeps official tools in their dedicated group', () => {
-  if (JSON.stringify(groupNames()) !== JSON.stringify(['官方工具', '自定义全部'])) throw new Error('wildcard swallowed official group');
+  if (JSON.stringify(groupNames()) !== JSON.stringify(['DSH 基础工具', '自定义全部'])) throw new Error('wildcard swallowed official group');
 });
 click(nodesBy((node) => hasClass(node, 'tx-groupMain'))[1]);
 renderOnce();
@@ -766,8 +766,8 @@ check('scope preview: legacy mode starts with the global-only catalog', () => {
 click(namedSwitch('按提供插件自动分组'));
 renderOnce();
 check('scope preview: enabling discovery shows inherited official tools before saving', () => {
-  if (!groupNames().includes('官方工具')) throw new Error('inherited tools missing before save');
-  if (namedSwitch('官方工具 ·').props['aria-checked'] !== false) throw new Error('allow-list preview should show official tools hidden');
+  if (!groupNames().includes('DSH 基础工具')) throw new Error('inherited tools missing before save');
+  if (namedSwitch('DSH 基础工具 ·').props['aria-checked'] !== false) throw new Error('allow-list preview should show official tools hidden');
   if (!texts().some((text) => text.includes('可见 0/5'))) throw new Error('newly managed tools absent from preview count');
 });
 click(namedSwitch('按提供插件自动分组'));
@@ -846,7 +846,7 @@ check('preset display: language changes localize built-ins while custom metadata
   for (const label of ['Standard mode', 'PTC mode', 'Minimal mode', 'Creator mode', '自定义专家', '用户自己编写的说明']) {
     if (!list.includes(label)) throw new Error('missing localized/custom text: ' + label);
   }
-  if (!groupNames().includes('Official tools') || groupNames().includes('官方工具')) {
+  if (!groupNames().includes('DSH core tools') || groupNames().includes('DSH 基础工具')) {
     throw new Error('automatic group names did not follow the locale change');
   }
 });
@@ -879,8 +879,8 @@ check('provider display: group uses the plugin title and icon with a package fal
 });
 click(nodesBy((node) => hasClass(node, 'tx-groupMain'))[0]);
 renderOnce();
-check('provider display: official tools keep their own localized provider underneath the aggregate', () => {
-  if (!texts().includes('官方工具') || !texts().includes('提供插件：文件读取')) throw new Error('official tool provider missing');
+check('provider display: official tools keep their own localized provider under the core group', () => {
+  if (!groupNames().includes('DSH 基础工具') || !texts().includes('提供插件：文件读取')) throw new Error('official tool provider missing');
 });
 nodesBy((node) => node.type === 'input' && node.props.placeholder === '搜索工具、插件或描述')[0]
   .props.onChange({ target: { value: '共享笔记' } });
@@ -926,7 +926,7 @@ check('search: matching tools are shown without changing the policy', () => {
   if (currentSaveButton().props.disabled !== true) throw new Error('search made the policy dirty');
   if (!texts().includes('匹配 1 个工具')) throw new Error('matching count is wrong');
 });
-click(namedSwitch('官方工具 ·'));
+click(namedSwitch('DSH 基础工具 ·'));
 renderOnce();
 check('search: a group switch still changes every tool in the group', () => {
   if (!texts().some((value) => value.includes('可见 3/5'))) throw new Error('group toggle affected only the filtered tool');
@@ -939,7 +939,7 @@ check('navigation: returning to the conversation and reopening keeps the draft a
   if (panelSelections.at(-1) !== null) throw new Error('return did not select the conversation');
   if (queryInput().props.value !== 'read') throw new Error('search was not restored');
   if (!texts().includes('有未保存的修改')) throw new Error('unsaved draft was lost');
-  if (namedSwitch('官方工具 ·').props['aria-checked'] !== false) throw new Error('group policy was lost');
+  if (namedSwitch('DSH 基础工具 ·').props['aria-checked'] !== false) throw new Error('group policy was lost');
   if (fetchCalls.filter((call) => String(call.url).endsWith('/inventory')).length !== readsBeforeReturn + 1) {
     throw new Error('reopening should refresh registrations once while keeping the draft');
   }
@@ -979,7 +979,7 @@ check('navigation: a save completed after leaving settles the reopened page corr
 componentProps.memory.snapshot = null;
 componentProps.memory.awaitingSnapshot = null;
 await mountInventory(await automaticInventory(automaticCatalogs));
-click(namedSwitch('官方工具 ·'));
+click(namedSwitch('DSH 基础工具 ·'));
 renderOnce();
 saveGate = new Promise((resolve) => { releaseSave = resolve; });
 click(currentSaveButton());
@@ -996,7 +996,7 @@ await settleLong(900);
 check('navigation: reopening after a save completed rejects old Host inventory', () => {
   if (componentProps.memory.pendingSave) throw new Error('save should already have completed');
   if (!componentProps.memory.awaitingSnapshot) throw new Error('unconfirmed saved version was discarded');
-  if (namedSwitch('官方工具 ·').props['aria-checked'] !== false) throw new Error('old inventory reverted the saved group policy');
+  if (namedSwitch('DSH 基础工具 ·').props['aria-checked'] !== false) throw new Error('old inventory reverted the saved group policy');
   if (texts().includes('有未保存的修改')) throw new Error('confirmed write should remain clean');
   if (fetchCalls.filter((call) => String(call.url).endsWith('/inventory')).length <= readsBeforeCompletedReturn) {
     throw new Error('reopening did not retry the Host read');
@@ -1006,14 +1006,14 @@ click(nodesBy((node) => node.type === 'button' && node.children.includes('重新
 await settle();
 check('navigation: a manual rescan cannot revert an unconfirmed saved snapshot', () => {
   if (!componentProps.memory.awaitingSnapshot) throw new Error('old rescan unexpectedly confirmed the saved version');
-  if (namedSwitch('官方工具 ·').props['aria-checked'] !== false) throw new Error('manual rescan reverted the saved policy');
+  if (namedSwitch('DSH 基础工具 ·').props['aria-checked'] !== false) throw new Error('manual rescan reverted the saved policy');
   if (texts().includes('有未保存的修改')) throw new Error('manual rescan made the saved policy dirty');
 });
 currentInventory = await automaticInventory(automaticCatalogs, Host.normalizeConfig(lastSavedDraft()));
 await settleLong(960);
 check('navigation: a matching Host revision confirms the saved snapshot', () => {
   if (componentProps.memory.awaitingSnapshot !== null) throw new Error('matching Host revision was not confirmed');
-  if (namedSwitch('官方工具 ·').props['aria-checked'] !== false) throw new Error('confirmed group policy changed');
+  if (namedSwitch('DSH 基础工具 ·').props['aria-checked'] !== false) throw new Error('confirmed group policy changed');
   if (texts().includes('有未保存的修改')) throw new Error('matching refresh made the policy dirty');
 });
 queryInput().props.onChange({ target: { value: 'read' } });
@@ -1031,10 +1031,10 @@ componentProps.memory.snapshot = null;
 componentProps.memory.awaitingSnapshot = null;
 const startingInventory = await automaticInventory(automaticCatalogs);
 await mountInventory(startingInventory);
-click(namedSwitch('官方工具 ·'));
+click(namedSwitch('DSH 基础工具 ·'));
 renderOnce();
 const savedInventory = await automaticInventory(automaticCatalogs, Host.normalizeConfig({
-  roles: { reviewer: { mode: 'open', groups: { '@official': 'off' } } },
+  roles: { reviewer: { mode: 'open', groups: { '@official/core': 'off' } } },
 }));
 saveResult = { status: 200, body: { ok: true, saved: true, configVersion: savedInventory.configVersion } };
 click(currentSaveButton());
@@ -1057,7 +1057,7 @@ check('saving: a background confirmation cannot cancel a later manual rescan', (
   if (!texts().includes('工具清单已更新。')) throw new Error('rescan completion feedback missing');
 });
 
-click(namedSwitch('官方工具 ·'));
+click(namedSwitch('DSH 基础工具 ·'));
 renderOnce();
 saveResult = { status: 409, body: { ok: false, code: 'config_conflict', error: 'conflict' } };
 click(currentSaveButton());
@@ -1066,7 +1066,7 @@ check('saving: conflicts preserve the draft and explain how to recover', () => {
   if (lastSavedDraft().configVersion !== savedInventory.configVersion) throw new Error('last successful revision was lost');
   if (!texts().includes('有未保存的修改')) throw new Error('the conflicting draft was discarded');
   if (!texts().some((value) => value.includes('配置已在别处更新'))) throw new Error('conflict notice missing');
-  if (namedSwitch('官方工具 ·').props['aria-checked'] !== true) throw new Error('conflicting edit was reverted');
+  if (namedSwitch('DSH 基础工具 ·').props['aria-checked'] !== true) throw new Error('conflicting edit was reverted');
 });
 const dismissError = nodesBy((node) => node.type === 'button' && node.props['aria-label'] === '关闭提示')[0];
 click(dismissError);
@@ -1100,14 +1100,14 @@ check('recovery: missing tools on startup retain their rules without stale warni
   if (unmatched().length !== 3 || !currentSaveButton().props.disabled) throw new Error('unmatched rules should be clean');
   if (groupNames().includes('@vendor/notes')) throw new Error('removed group remains active');
 });
-click(namedSwitch('官方工具 ·'));
+click(namedSwitch('DSH 基础工具 ·'));
 renderOnce();
 currentInventory = allRegistered;
 windowListeners.get('focus')();
 await settle();
 check('recovery: focus rediscovers reinstalled tools and restores hidden rules without losing edits', () => {
   if (unmatched().length || namedSwitch('@vendor/notes ·')?.props['data-mixed'] !== 'true') throw new Error('restored group or tool exception lost');
-  if (namedSwitch('官方工具 ·').props['aria-checked'] !== false || currentSaveButton().props.disabled) throw new Error('draft lost');
+  if (namedSwitch('DSH 基础工具 ·').props['aria-checked'] !== false || currentSaveButton().props.disabled) throw new Error('draft lost');
 });
 currentInventory = removed;
 let confirmations = 0;
@@ -1123,7 +1123,7 @@ click(buttonWith('重新扫描'));
 await settle();
 check('recovery: cancelling a conflicting rescan keeps the old revision and edits', () => {
   if (confirmations !== 1 || componentProps.memory.snapshot.configVersion !== removed.configVersion) throw new Error('wrong conflict handling');
-  if (unmatched().length !== 3 || namedSwitch('官方工具 ·').props['aria-checked'] !== false) throw new Error('draft overwritten');
+  if (unmatched().length !== 3 || namedSwitch('DSH 基础工具 ·').props['aria-checked'] !== false) throw new Error('draft overwritten');
 });
 window.confirm = () => true;
 currentInventory = removed;
@@ -1158,6 +1158,59 @@ check('recovery: API-only clients see a sign-in hint and cannot edit', () => {
   if (!texts().some(item => item.includes('登录 DSH 网页端')) || !buttonWith('移除规则').props.disabled) throw new Error('missing read-only state');
 });
 componentProps.memory.snapshot = null;
+const cuaPackage = '@deepseek-ai/dsh-cua-bundle';
+const terminalPackage = '@deepseek-ai/dsh-experimental-terminal-bundle';
+const codexPackage = '@deepseek-ai/dsh-subagent-codex';
+const splitInventory = await automaticInventory({ reviewer: [
+  { name: 'cua_run_code', provider: { plugin: cuaPackage, official: true } },
+  { name: 'terminal_open', provider: { plugin: terminalPackage, official: true } },
+  { name: 'terminal_list', provider: { plugin: terminalPackage, official: true } },
+  { name: 'subagent_codex', provider: { plugin: codexPackage, official: true } },
+] }, Host.normalizeConfig({ roles: { reviewer: { groups: { '@official': 'off' } } } }));
+await mountInventory(splitInventory);
+check('official plugins: legacy off is an inherited default, never an unmatched rule', () => {
+  if (groupNames().join() !== [cuaPackage, terminalPackage, codexPackage].join()) throw new Error('incorrect split');
+  if (unmatched().length || !currentSaveButton().props.disabled) throw new Error('legacy setting lost');
+  for (const name of groupNames()) if (namedSwitch(name + ' ·').props['aria-checked']) throw new Error(name + ' opened');
+});
+click(buttonWith('官方扩展'));
+renderOnce();
+check('categories: folding extensions only changes presentation', () => {
+  if (groupNames().length || !currentSaveButton().props.disabled) throw new Error('category fold changed policy');
+});
+queryInput().props.onChange({ target: { value: 'terminal_list' } });
+renderOnce();
+check('categories: search opens a collapsed section and only the matching tools', () => {
+  if (groupNames().join() !== terminalPackage || !texts().includes('terminal_list') || texts().includes('terminal_open')) throw new Error('wrong matches');
+});
+queryInput().props.onChange({ target: { value: '' } });
+renderOnce();
+check('categories: clearing the query restores category collapse', () => {
+  if (groupNames().length) throw new Error('expanded category leaked out of search');
+});
+click(buttonWith('官方扩展'));
+renderOnce();
+click(namedSwitch(cuaPackage + ' ·'));
+renderOnce();
+click(nodesBy(node => hasClass(node, 'tx-groupMain'))[1]);
+renderOnce();
+click(namedSwitch('terminal_open'));
+renderOnce();
+click(currentSaveButton());
+await settle();
+check('official plugins: save independent plugin and tool exceptions over a legacy default', () => {
+  const role = lastSavedDraft().roles.reviewer;
+  if (role.groups['@official'] !== 'off' || role.groups['@plugin/' + cuaPackage] !== 'on'
+    || role.tools.terminal_open !== 'on' || role.groups['@plugin/' + codexPackage]) throw new Error('wrong saved exceptions');
+  if (namedSwitch(codexPackage + ' ·').props['aria-checked']) throw new Error('unrelated plugin changed');
+});
+click(buttonWith('跟随角色默认规则'));
+renderOnce();
+check('official plugins: legacy fallback may be removed explicitly', () => {
+  if (!namedSwitch(codexPackage + ' ·').props['aria-checked'] || buttonWith('跟随角色默认规则')) throw new Error('legacy setting retained');
+});
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
 const mcpBridge = { plugin: '@deepseek-ai/dsh-mcp-client', official: true };
 const mcpCatalog = [
   { name: 'read', provider: { plugin: '@deepseek-ai/dsh-tool-files', official: true } },
@@ -1168,8 +1221,8 @@ await mountInventory(await automaticInventory({ reviewer: mcpCatalog }, Host.nor
   roles: { reviewer: { groups: { '@official': 'off' } } },
 })));
 check('global MCP: each server has its own visible switch', () => {
-  if (JSON.stringify(groupNames()) !== JSON.stringify(['官方工具', 'ida', 'notes'])) throw new Error('server groups are missing');
-  if (namedSwitch('官方工具 ·').props['aria-checked'] !== false) throw new Error('official tools should be hidden');
+  if (JSON.stringify(groupNames()) !== JSON.stringify(['DSH 基础工具', 'ida', 'notes'])) throw new Error('server groups are missing');
+  if (namedSwitch('DSH 基础工具 ·').props['aria-checked'] !== false) throw new Error('official tools should be hidden');
   if (namedSwitch('ida ·').props['aria-checked'] !== true || namedSwitch('notes ·').props['aria-checked'] !== true) {
     throw new Error('server switches did not use the role baseline');
   }
