@@ -623,11 +623,13 @@ const automaticCatalogs = {
     { name: 'read', description: 'Other implementation', provider: { plugin: '@vendor/notes', official: false } },
   ],
 };
-async function automaticInventory(catalogs, config = Host.normalizeConfig({})) {
+async function automaticInventory(catalogs, config = Host.normalizeConfig({}), pluginPackages) {
   const presets = { list: async () => Object.keys(catalogs).map((id, order) => ({ id, order, name: id === 'reviewer' ? '审阅者' : '研究员' })) };
   return Host.buildInventory({
+    baseUrl: 'file:///profile/package.json',
     tools: { toolCatalog: () => [], presetToolCatalog: async (_presets, id) => catalogs[id] },
     get(name) {
+      if (name === 'pluginPackages') return pluginPackages;
       if (name === 'agentPresets') return presets;
       if (name === 'configEditor') return { edit() {}, entries: () => [{ options: { id: Host.ROW_ID } }] };
       return undefined;
@@ -1166,10 +1168,22 @@ const splitInventory = await automaticInventory({ reviewer: [
   { name: 'terminal_open', provider: { plugin: terminalPackage, official: true } },
   { name: 'terminal_list', provider: { plugin: terminalPackage, official: true } },
   { name: 'subagent_codex', provider: { plugin: codexPackage, official: true } },
-] }, Host.normalizeConfig({ roles: { reviewer: { groups: { '@official': 'off' } } } }));
+] }, Host.normalizeConfig({ roles: { reviewer: { groups: { '@official': 'off' } } } }), {
+  metaOf(name) {
+    if (name === '@deepseek-ai/dsh-cua') return { title: { zh: '自动电脑操作服务' }, icon: pluginIcon };
+  },
+});
 await mountInventory(splitInventory);
+check('official plugins: built-in CUA shows its feature name, package id and pointer icon', () => {
+  const images = [];
+  walk(nodesBy(node => hasClass(node, 'tx-groupMain'))[0], ({ node }) => {
+    if (node?.type === 'img') images.push(node.props.src);
+  });
+  if (groupNames()[0] !== '自动电脑操作' || !texts().some(t => t.includes(cuaPackage))
+    || images.length !== 1 || images[0] !== pluginIcon) throw new Error('CUA metadata missing');
+});
 check('official plugins: legacy off is an inherited default, never an unmatched rule', () => {
-  if (groupNames().join() !== [cuaPackage, terminalPackage, codexPackage].join()) throw new Error('incorrect split');
+  if (groupNames().join() !== ['自动电脑操作', terminalPackage, codexPackage].join()) throw new Error('incorrect split');
   if (unmatched().length || !currentSaveButton().props.disabled) throw new Error('legacy setting lost');
   for (const name of groupNames()) if (namedSwitch(name + ' ·').props['aria-checked']) throw new Error(name + ' opened');
 });
@@ -1190,7 +1204,7 @@ check('categories: clearing the query restores category collapse', () => {
 });
 click(buttonWith('官方扩展'));
 renderOnce();
-click(namedSwitch(cuaPackage + ' ·'));
+click(namedSwitch('自动电脑操作 ·'));
 renderOnce();
 click(nodesBy(node => hasClass(node, 'tx-groupMain'))[1]);
 renderOnce();

@@ -90,6 +90,11 @@ DSH 会把 MCP 服务器名单与每个服务器的 instructions 直接写进系
 
 Tool Exposure manages which inherited tools each DeepSeek Harness agent preset can see, and hides the matching MCP server prompt text along with the tools. Saved policies apply to new sessions.
 
+## 项目贡献者
+
+- [keyblues](https://github.com/keyblues) 创建并维护本项目。
+- OpenAI Codex（项目署名 **GPT-6.3 Astra**）根据用户反馈，检测并修复了 DSH `0.3.0-rc.2` 中「自动电脑操作」名称和图标缺失的问题，并补充了回归测试。修复收录于 `1.4.1`。
+
 ## 许可
 
 [MIT](LICENSE)

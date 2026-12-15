@@ -1,6 +1,7 @@
 import { MCP_SERVER_NAME } from './policy.js';
 const MCP_CLIENT = '@deepseek-ai/dsh-mcp-client';
 const MCP_MANAGER = '@deepseek-ai/dsh-mcp-manager';
+export const CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle';
 
 // Some official bundles install several tool modules, or configure one
 // shared module with different providers. Keep the registering module for
@@ -9,8 +10,8 @@ const fallbackBundles = new Map([
   ['@deepseek-ai/dsh-tool-terminal', '@deepseek-ai/dsh-experimental-terminal-bundle'],
   ['@deepseek-ai/dsh-terminal-panel', '@deepseek-ai/dsh-experimental-terminal-bundle'],
   ['@deepseek-ai/dsh-tool-ralph', '@deepseek-ai/dsh-experimental-ralph-bundle'],
-  ['@deepseek-ai/dsh-cua-windows', '@deepseek-ai/dsh-cua-bundle'],
-  ['@deepseek-ai/dsh-cua-macos', '@deepseek-ai/dsh-cua-bundle'],
+  ['@deepseek-ai/dsh-cua-windows', CUA_BUNDLE],
+  ['@deepseek-ai/dsh-cua-macos', CUA_BUNDLE],
 ]);
 
 // The same module (e.g. tool-subagent) can appear in several bundles.

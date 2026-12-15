@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dsh: ['0.2.2-rc.5', '0.3.0-rc.1']
+        dsh: ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.2']
     steps:
       - uses: actions/checkout@v6
         with:
@@ -29,7 +29,7 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: '12.16.1'
       - name: Install the DSH test runtime
@@ -53,7 +53,7 @@ jobs:
           npm pack --ignore-scripts --pack-destination "$PACKAGE_DIR"
           node test/package-smoke.mjs "$PACKAGE_DIR"/*.tgz
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'release' && matrix.dsh == '0.3.0-rc.1'
+        if: github.event_name == 'release' && matrix.dsh == '0.3.0-rc.2'
         with:
           name: verified-npm-package
           path: ${{ runner.temp }}/dsh-package/*.tgz

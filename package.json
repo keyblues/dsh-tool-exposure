@@ -1,6 +1,6 @@
 {
   "name": "dsh-tool-exposure",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "DeepSeek Harness tool exposure by role: manage built-in tools together and control individual extensions, plugins and MCP servers. Hiding an MCP server also hides its system-prompt instructions and server listing. DSH 通用工具暴露管理：合并基础工具，按官方扩展、第三方插件和 MCP 服务器自动分组，按角色控制全局与预设继承工具；隐藏 MCP 服务器时同步裁剪其系统提示词说明。",
   "keywords": [
     "dsh",
@@ -17,6 +17,10 @@
   ],
   "license": "MIT",
   "author": "keyblues",
+  "contributors": [
+    "keyblues",
+    { "name": "OpenAI Codex — GPT-6.3 Astra (project alias)" }
+  ],
   "type": "module",
   "repository": {
     "type": "git",

@@ -319,8 +319,14 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       console.log('PASS profile: Codex is separate from other subagent providers');
     }
     if (cuaEntries.length) {
-      assert.equal(standard.find(tool => tool.name === 'cua_run_code')?.source, '@plugin/@deepseek-ai/dsh-cua-bundle');
-      assert.equal(inventory.roleTools.ptc.find(tool => tool.name === 'cua')?.source, '@plugin/@deepseek-ai/dsh-cua-bundle');
+      const program = standard.find(tool => tool.name === 'cua_run_code');
+      const raw = inventory.roleTools.ptc.find(tool => tool.name === 'cua');
+      assert.equal(program?.source, '@plugin/@deepseek-ai/dsh-cua-bundle');
+      assert.equal(raw?.source, program.source);
+      assert.equal(raw.provider.packageMeta, program.provider.packageMeta);
+      const cuaMeta = inventory.providerMetadata[program.provider.packageMeta];
+      assert.equal(cuaMeta?.title?.zh, '自动电脑操作');
+      assert.match(cuaMeta?.icon ?? '', /^data:image\/svg\+xml;base64,/);
       assert.ok(!inventory.roleTools.ptc.some(tool => tool.name === 'cua_run_code'));
       const terminals = standard.filter(tool => tool.source === '@plugin/' + terminalBundle);
       assert.ok(terminals.some(tool => tool.name === 'terminal_open'));
@@ -331,7 +337,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       console.log('PASS profile: desktop CUA appears in the correct role catalogs before the first session');
     }
     assert.ok(standard?.length > 1, 'real standard preset tools are present');
-    assert.ok(standard.some((tool) => tool.provider?.official && tool.source === (candidateActive ? '@official/core' : '@official')));
+    // v1.4.0 already splits official extensions from the core tools.
+    const installedVersion = JSON.parse(readFileSync(join(profile, 'node_modules', packageName, 'package.json'), 'utf8')).version;
+    const coreGroup = /^1\.[0-3]\./.test(installedVersion) ? '@official' : '@official/core';
+    assert.ok(standard.some((tool) => tool.provider?.official && tool.source === coreGroup));
     const custom = standard.find((tool) => tool.name === 'profile_probe_custom');
     assert.equal(custom?.provider?.plugin, 'dsh-fixture-provider');
     assert.equal(custom.source, '@plugin/dsh-fixture-provider');
@@ -421,6 +430,10 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(restored.body.configVersion, inventory.configVersion);
     console.log('PASS profile: a rescan provides the revision needed to save again');
 
+    const cuaGroup = '@plugin/@deepseek-ai/dsh-cua-bundle';
+    if (options.upgradeArchive && coreGroup === '@official/core') {
+      drafts[0].roles.standard.groups[cuaGroup] = 'off';
+    }
     const mcpSave = await save({ ...drafts[0], configVersion: restored.body.configVersion });
     assert.equal(mcpSave.status, 200, JSON.stringify(mcpSave));
     const filtered = await (await fetch(`${origin}${routePath}/effective?role=standard`, { headers })).json();
@@ -446,6 +459,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       await verifyRouteAuthentication(upgraded);
       assert.deepEqual(upgraded.inventory.mcpServers, expectedMcpServers);
       assert.equal(upgraded.inventory.configVersion, mcpSave.body.configVersion);
+      assert.deepEqual(upgraded.inventory.roles.find(role => role.id === 'standard').groups, drafts[0].roles.standard.groups);
       const response = await fetch(`${upgraded.origin}${routePath}/effective?role=standard`, { headers: upgraded.headers });
       assert.equal(response.status, 200);
       const effective = await response.json();
