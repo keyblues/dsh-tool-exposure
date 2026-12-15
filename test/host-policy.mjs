@@ -881,6 +881,55 @@ check('buildInventory: preserve missing preset metadata for Client localization'
   eq(wire.id, 'b', 'stable preset identity is unchanged');
 });
 
+const cuaBundle = '@deepseek-ai/dsh-cua-bundle';
+const cuaService = '@deepseek-ai/dsh-cua';
+async function cuaInventory(metaOf) {
+  const services = {
+    pluginPackages: { metaOf },
+    computerUse: { providerName: 'dsh-cua' },
+    agentPresets: { list: () => [{ id: 'standard' }, { id: 'ptc' }] },
+  };
+  return T.buildInventory({
+    baseUrl: 'file:///profile/package.json',
+    tools: { toolCatalog: () => [], presetToolCatalog: () => [] },
+    get: name => services[name],
+  }, T.normalizeConfig({ roles: { standard: { groups: { ['@plugin/' + cuaBundle]: 'off' } } } }));
+}
+
+const bundleMeta = { title: { zh: '旧版电脑操作' }, icon: 'bundle-icon' };
+const serviceMeta = { title: { zh: '自动电脑操作服务', ja: 'Computer Useサービス' }, icon: 'service-icon' };
+const reads = [];
+const legacyCua = await cuaInventory(name => {
+  reads.push(name);
+  return name === cuaBundle ? bundleMeta : serviceMeta;
+});
+check('CUA: prefer complete bundle metadata and reuse it across presets', () => {
+  assert.deepEqual(reads, [cuaBundle]);
+  assert.deepEqual(legacyCua.providerMetadata, [bundleMeta]);
+});
+const missingIcon = await cuaInventory(name => name === cuaBundle ? { title: bundleMeta.title } : serviceMeta);
+check('CUA: a missing icon does not replace the bundle title', () => {
+  assert.deepEqual(missingIcon.providerMetadata, [{ title: bundleMeta.title, icon: serviceMeta.icon }]);
+});
+for (const [label, bundle, icon] of [
+  ['manifest name only', { title: cuaBundle, icon: 'bundle-icon' }, 'bundle-icon'],
+  ['unreadable bundle', null, 'service-icon'],
+]) {
+  const inventory = await cuaInventory(name => {
+    if (name === cuaService) return serviceMeta;
+    if (!bundle) throw new Error('missing package');
+    return bundle;
+  });
+  check('CUA: preserve localized metadata and role rules with ' + label, () => {
+    assert.deepEqual(inventory.providerMetadata, [{
+      title: { zh: '自动电脑操作', en: 'Computer use', ja: serviceMeta.title.ja }, icon,
+    }]);
+    assert.equal(inventory.roleTools.standard[0].provider.packageMeta, 0);
+    assert.equal(inventory.roleTools.ptc[0].provider.packageMeta, 0);
+    assert.deepEqual(Object.fromEntries(inventory.roles.map(role => [role.id, role.hidden])), { standard: 1, ptc: 0 });
+  });
+}
+
 const perRoleCatalogs = {
   a: [{ name: 'read', provider: { plugin: '@deepseek-ai/dsh-tool-files', official: true } }],
   b: [{ name: 'read', provider: { plugin: '@vendor/documents', official: false } }],

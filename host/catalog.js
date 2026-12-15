@@ -1,4 +1,5 @@
 import { buildToolIndex, resolveRolePolicy, roleEntryOf, serverVisibleInView, isObject, MCP_SERVER_NAME, SOURCE_ID_PATTERN } from '../policy.js';
+import { CUA_BUNDLE } from '../providers.js';
 import { TAG, ROW_ID, optionalService } from './services.js';
 import { configTarget, configVersion, isValidRoleId } from './config.js';
 import { cuaPreview, withCua } from './cua.js';
@@ -165,19 +166,34 @@ function makeProviderDisplay(ctx) {
   const packages = optionalService(ctx, 'pluginPackages');
   const metadata = [];
   const references = new Map();
+  function readMeta(specifier, baseUrl) {
+    try {
+      return packages.metaOf(specifier, baseUrl);
+    } catch {
+      // Metadata is optional. Keep the provider identity even when its files cannot be read.
+      return undefined;
+    }
+  }
   function lookup(specifier, baseUrl) {
     if (typeof packages?.metaOf !== 'function' || typeof baseUrl !== 'string' || !specifier) return undefined;
     const key = JSON.stringify([baseUrl, specifier]);
     if (references.has(key)) return references.get(key);
+    let meta = readMeta(specifier, baseUrl);
+    // DSH rc.2 ships CUA inside the web app. Keep the bundle ID for saved
+    // rules, but use the feature name and the service's artwork on newer hosts.
+    if (specifier === CUA_BUNDLE && (!meta?.title || meta.title === specifier || !meta.icon)) {
+      const service = readMeta('@deepseek-ai/dsh-cua', baseUrl);
+      const locales = isObject(service?.title) ? service.title : {};
+      meta = {
+        title: meta?.title && meta.title !== specifier ? meta.title
+          : { ...locales, en: 'Computer use', zh: '自动电脑操作' },
+        icon: meta?.icon || service?.icon,
+      };
+    }
     let id;
-    try {
-      const meta = packages.metaOf(specifier, baseUrl);
-      if (meta?.title !== undefined || typeof meta?.icon === 'string') {
-        id = metadata.length;
-        metadata.push({ title: meta.title, icon: meta.icon });
-      }
-    } catch {
-      // Metadata is optional. Keep the provider identity even when its files cannot be read.
+    if (meta?.title !== undefined || typeof meta?.icon === 'string') {
+      id = metadata.length;
+      metadata.push({ title: meta.title, icon: meta.icon });
     }
     references.set(key, id);
     return id;

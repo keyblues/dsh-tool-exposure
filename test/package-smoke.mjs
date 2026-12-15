@@ -12,7 +12,7 @@ const runtime = resolve(process.env.DSH_TEST_INSTALL_DIR ?? project);
 const installed = createRequire(join(runtime, 'package.json'));
 const candidate = resolve(archive);
 const version = JSON.parse(readFileSync(installed.resolve('@deepseek-ai/dsh/package.json'), 'utf8')).version;
-const previous = version.startsWith('0.2.') ? '1.0.2' : '1.2.0';
+const previous = version.startsWith('0.2.') ? '1.0.2' : version === '0.3.0-rc.1' ? '1.2.0' : '1.4.0';
 
 if (process.argv[3]) {
   const rollbackArchive = resolve(process.argv[3]);

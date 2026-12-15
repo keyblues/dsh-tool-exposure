@@ -1,7 +1,7 @@
+import { CUA_BUNDLE } from '../providers.js';
 import { optionalService } from './services.js';
 
-const bundle = '@deepseek-ai/dsh-cua-bundle';
-const provider = { plugin: bundle, module: bundle, official: true };
+const provider = { plugin: CUA_BUNDLE, module: CUA_BUNDLE, official: true };
 
 function cuaTool(name) {
   return {
