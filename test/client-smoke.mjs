@@ -782,8 +782,8 @@ check('scope preview: disabling discovery removes inherited tools before saving'
 /* -------------------- preset display copy and stable ids -------------------- */
 
 const displayRoster = [
-  { id: 'standard', order: 1 }, { id: 'ptc', order: 2 }, { id: 'minimal', order: 3 }, { id: 'cordis', order: 4 },
-  { id: 'custom-expert', order: 5, name: '自定义专家', description: '用户自己编写的说明' },
+  { id: 'standard', order: 1 }, { id: 'chat', order: 2 }, { id: 'ptc', order: 3 }, { id: 'minimal', order: 4 }, { id: 'cordis', order: 5 },
+  { id: 'custom-expert', order: 6, name: '自定义专家', description: '用户自己编写的说明' },
 ];
 const displayInventory = await Host.buildInventory({
   tools: { toolCatalog: () => [], presetToolCatalog: async () => [
@@ -797,12 +797,13 @@ const displayInventory = await Host.buildInventory({
 await mountInventory(displayInventory);
 check('preset display: localized built-in names and descriptions keep every preset id visible', () => {
   const labels = nodesBy((node) => hasClass(node, 'tx-roleName')).map((node) => node.children.join(''));
-  if (JSON.stringify(labels) !== JSON.stringify(['标准模式', 'PTC 模式', '极简模式', '创造模式', '自定义专家'])) {
+  if (JSON.stringify(labels) !== JSON.stringify(['标准模式', '聊天模式', 'PTC 模式', '极简模式', '创造模式', '自定义专家'])) {
     throw new Error('wrong display names: ' + JSON.stringify(labels));
   }
   const ids = nodesBy((node) => node.type === 'code' && hasClass(node, 'tx-roleId')).map((node) => node.children.join(''));
   for (const { id } of displayRoster) if (!ids.includes(id)) throw new Error('preset id is hidden: ' + id);
   if (!texts().some((value) => value.startsWith('用对话定制 DSH'))) throw new Error('localized description is missing');
+  if (!texts().some((value) => value.startsWith('接近 DeepSeek 网页端的对话体验'))) throw new Error('localized chat description is missing');
   if (!texts().includes('用户自己编写的说明')) throw new Error('custom description was replaced');
   const description = nodesBy((node) => hasClass(node, 'tx-roleDesc') && node.children.includes('用户自己编写的说明'))[0];
   if (description?.props.title !== '用户自己编写的说明') throw new Error('role descriptions lost their full tooltip');
@@ -820,15 +821,26 @@ check('preset display: search matches the localized name and raw preset id', () 
   if (nodesBy((node) => hasClass(node, 'tx-roleCard')).length !== 1 || !texts().includes('PTC 模式')) {
     throw new Error('id search did not find PTC');
   }
+  roleSearchInput().props.onChange({ target: { value: '聊天模式' } });
+  renderOnce();
+  if (nodesBy((node) => hasClass(node, 'tx-roleCard')).length !== 1 || !texts().includes('chat')) {
+    throw new Error('localized search did not find the chat preset');
+  }
+  roleSearchInput().props.onChange({ target: { value: 'chat' } });
+  renderOnce();
+  if (nodesBy((node) => hasClass(node, 'tx-roleCard')).length !== 1 || !texts().includes('聊天模式')) {
+    throw new Error('id search did not find chat');
+  }
 });
 roleSearchInput().props.onChange({ target: { value: '' } });
 renderOnce();
 ctx.locale.register('settings.agentPreset', { zh: {
   presetStandardName: '宿主标准名称', presetStandardDescription: '宿主提供的模式说明',
+  presetChatName: '宿主聊天模式', presetChatDescription: '宿主提供的聊天说明',
 } });
 renderOnce();
 check('preset display: prefer the Host locale dictionary and retain user-authored overrides', () => {
-  if (!texts().includes('宿主标准名称') || !texts().includes('宿主提供的模式说明')) {
+  if (!texts().includes('宿主标准名称') || !texts().includes('宿主提供的模式说明') || !texts().includes('宿主聊天模式')) {
     throw new Error('Host display copy was not used');
   }
   const override = { ...displayInventory, roles: displayInventory.roles.map((role) => role.id === 'standard'
@@ -845,7 +857,7 @@ document.documentElement.lang = 'en';
 renderOnce();
 check('preset display: language changes localize built-ins while custom metadata stays verbatim', () => {
   const list = texts();
-  for (const label of ['Standard mode', 'PTC mode', 'Minimal mode', 'Creator mode', '自定义专家', '用户自己编写的说明']) {
+  for (const label of ['Standard mode', 'Chat mode', 'PTC mode', 'Minimal mode', 'Creator mode', '自定义专家', '用户自己编写的说明']) {
     if (!list.includes(label)) throw new Error('missing localized/custom text: ' + label);
   }
   if (!groupNames().includes('DSH core tools') || groupNames().includes('DSH 基础工具')) {
@@ -853,6 +865,63 @@ check('preset display: language changes localize built-ins while custom metadata
   }
 });
 document.documentElement.lang = 'zh-CN';
+
+const restrictedInventory = await Host.buildInventory({
+  tools: {
+    toolCatalog: () => [
+      { name: 'read', description: 'Read', provider: { plugin: '@deepseek-ai/dsh-tool-fs', official: true } },
+      { name: 'web_search', description: 'Search', provider: { plugin: '@deepseek-ai/dsh-tool-web', official: true } },
+    ],
+    async inspectPreset(_presets, id) {
+      if (id === 'chat') {
+        return {
+          catalog: [{ name: 'web_search', description: 'Search', provider: { plugin: '@deepseek-ai/dsh-tool-web', official: true } }],
+          admittedExtra: new Set(),
+          rootRestricted: true,
+          completePrompt: true,
+        };
+      }
+      return {
+        catalog: [
+          { name: 'read', description: 'Read', provider: { plugin: '@deepseek-ai/dsh-tool-fs', official: true } },
+          { name: 'web_search', description: 'Search', provider: { plugin: '@deepseek-ai/dsh-tool-web', official: true } },
+        ],
+        admittedExtra: new Set(),
+        rootRestricted: false,
+        completePrompt: false,
+      };
+    },
+  },
+  get(name) {
+    if (name === 'mcpManager') return { list: () => [{ name: 'zero_tool' }] };
+    if (name === 'agentPresets') return { list: async () => [{ id: 'chat', order: 1 }, { id: 'standard', order: 2 }] };
+    if (name === 'configEditor') return { edit() {}, entries: () => [{ options: { id: Host.ROW_ID } }] };
+  },
+}, Host.normalizeConfig({}));
+await mountInventory(restrictedInventory);
+check('root-restricted completePrompt preset shows hint, hides zero-tool MCPs, and saves cleanly', () => {
+  if (!texts().some((value) => value.includes('此预设在根注册表层限制了允许使用的工具'))) {
+    throw new Error('rootRestricted hint missing');
+  }
+  if (groupNames().includes('zero_tool')) throw new Error('zero-tool MCP group should not appear on completePrompt role');
+  if (JSON.stringify(groupNames()) !== JSON.stringify(['DSH 基础工具'])) throw new Error('unexpected groups for chat: ' + JSON.stringify(groupNames()));
+});
+click(namedSwitch('DSH 基础工具 ·'));
+renderOnce();
+click(currentSaveButton());
+await settle();
+check('root-restricted preset saves tool policy cleanly', () => {
+  const body = lastSavedDraft();
+  if (body.roles.chat?.groups?.['@official/core'] !== 'off') throw new Error('chat group rule not saved: ' + JSON.stringify(body));
+});
+click(nodesBy((node) => hasClass(node, 'tx-roleCard'))[1]);
+renderOnce();
+check('normal sibling role still shows zero-tool MCP group without restricted hint', () => {
+  if (!groupNames().includes('zero_tool')) throw new Error('zero-tool MCP group missing on standard role');
+  if (texts().some((value) => value.includes('此预设在根注册表层限制了允许使用的工具'))) {
+    throw new Error('rootRestricted hint leaked to unrestricted role');
+  }
+});
 
 componentProps = registrations[0].options.inject();
 componentProps.memory.snapshot = null;

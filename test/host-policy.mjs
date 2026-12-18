@@ -1547,6 +1547,166 @@ check('a partial MCP scan never enables cleanup or exposes the reserved transpor
   assert.ok(degraded.diagnostics.length);
 });
 
+check('isCuaRuntimeSkill: matches only the built-in dsh-cua runtime skill', () => {
+  eq(T.isCuaRuntimeSkill({ name: 'computer-use', provider: 'dsh-cua', source: 'runtime' }), true, 'built-in skill');
+  eq(T.isCuaRuntimeSkill({ name: 'computer-use', provider: 'filesystem', source: 'project-dsh' }), false, 'project override');
+  eq(T.isCuaRuntimeSkill({ name: 'other', provider: 'dsh-cua', source: 'runtime' }), false, 'different name');
+  eq(T.isCuaRuntimeSkill(null), false, 'null');
+});
+
+await (async () => {
+  const hiddenAgent = {};
+  const openAgent = {};
+  const hiddenScopes = new Set([hiddenAgent]);
+  const cuaSkill = { name: 'computer-use', provider: 'dsh-cua', source: 'runtime', content: 'built-in' };
+  const projectSkill = { name: 'computer-use', provider: 'filesystem', source: 'project-dsh', content: 'project' };
+  const otherSkill = { name: 'notes', provider: 'notes', source: 'runtime', content: 'notes' };
+  const fakeSkills = {
+    async snapshot(options) {
+      if (options?.scope === 'project') return { skills: [projectSkill, otherSkill], complete: true };
+      return { skills: [cuaSkill, otherSkill], complete: true };
+    },
+    async get(name, options) {
+      if (name === 'notes') return otherSkill;
+      if (name === 'computer-use') return options?.scope === 'project' ? projectSkill : cuaSkill;
+      return undefined;
+    },
+  };
+  let cleanup;
+  const fakeCtx = {
+    inject(deps, cb) {
+      eq(deps, ['skills'], 'inject skills');
+      cb({
+        skills: fakeSkills,
+        effect(fn) {
+          cleanup = fn();
+          return cleanup;
+        },
+      });
+    },
+  };
+  T.bindCuaSkillFilter(fakeCtx, (scope) => hiddenScopes.has(scope));
+  const hiddenSnap = await fakeSkills.snapshot({ scope: hiddenAgent });
+  const openSnap = await fakeSkills.snapshot({ scope: openAgent });
+  const projectSnap = await fakeSkills.snapshot({ scope: 'project' });
+  const hiddenGet = await fakeSkills.get('computer-use', { scope: hiddenAgent });
+  const openGet = await fakeSkills.get('computer-use', { scope: openAgent });
+  const projectGet = await fakeSkills.get('computer-use', { scope: 'project' });
+  const otherGet = await fakeSkills.get('notes', { scope: hiddenAgent });
+  cleanup();
+  const afterDisposeSnap = await fakeSkills.snapshot({ scope: hiddenAgent });
+  const afterDisposeGet = await fakeSkills.get('computer-use', { scope: hiddenAgent });
+  check('bindCuaSkillFilter: suppresses dsh-cua skill on hidden scopes and restores on dispose', () => {
+    eq(hiddenSnap.skills.map((s) => s.name), ['notes'], 'hidden snapshot');
+    eq(openSnap.skills.map((s) => s.name), ['computer-use', 'notes'], 'open snapshot');
+    eq(projectSnap.skills.map((s) => s.name), ['computer-use', 'notes'], 'project snapshot');
+    eq(hiddenGet, undefined, 'hidden get');
+    eq(openGet.provider, 'dsh-cua', 'open get');
+    eq(projectGet.provider, 'filesystem', 'project get');
+    eq(otherGet.provider, 'notes', 'other skill get');
+    eq(afterDisposeSnap.skills.map((s) => s.name), ['computer-use', 'notes'], 'restored snapshot');
+    eq(afterDisposeGet.provider, 'dsh-cua', 'restored get');
+  });
+})();
+
+const inspectedInv = await T.buildInventory({
+  tools: {
+    toolCatalog: () => [
+      { name: 'read', description: 'Read', provider: { plugin: '@deepseek-ai/dsh-tool-fs', official: true } },
+      { name: 'web_search', description: 'Search', provider: { plugin: '@deepseek-ai/dsh-tool-web', official: true } },
+    ],
+    async inspectPreset(_presets, id, extra) {
+      if (id === 'chat') {
+        return {
+          catalog: [{ name: 'web_search', description: 'Search', provider: { plugin: '@deepseek-ai/dsh-tool-web', official: true } }],
+          admittedExtra: new Set(),
+          rootRestricted: true,
+          completePrompt: true,
+        };
+      }
+      return {
+        catalog: [
+          { name: 'read', description: 'Read', provider: { plugin: '@deepseek-ai/dsh-tool-fs', official: true } },
+          { name: 'web_search', description: 'Search', provider: { plugin: '@deepseek-ai/dsh-tool-web', official: true } },
+        ],
+        admittedExtra: new Set(extra),
+        rootRestricted: false,
+        completePrompt: false,
+      };
+    },
+  },
+  get(key) {
+    if (key === 'computerUse') return { providerName: 'dsh-cua' };
+    if (key === 'mcpManager') return { list: () => [{ name: 'zero_tool' }] };
+    if (key === 'agentPresets') return { list: async () => [{ id: 'chat' }, { id: 'standard' }] };
+  },
+}, T.normalizeConfig({}));
+const inspectedEff = await T.buildEffective({
+  tools: {
+    toolCatalog: () => [
+      { name: 'read', description: 'Read', provider: { plugin: '@deepseek-ai/dsh-tool-fs', official: true } },
+      { name: 'web_search', description: 'Search', provider: { plugin: '@deepseek-ai/dsh-tool-web', official: true } },
+    ],
+    async inspectPreset(_presets, id) {
+      return {
+        catalog: [{ name: 'web_search', description: 'Search', provider: { plugin: '@deepseek-ai/dsh-tool-web', official: true } }],
+        admittedExtra: new Set(),
+        rootRestricted: id === 'chat',
+        completePrompt: id === 'chat',
+      };
+    },
+  },
+  get(key) {
+    if (key === 'computerUse') return { providerName: 'dsh-cua' };
+    if (key === 'mcpManager') return { list: () => [{ name: 'zero_tool' }] };
+    if (key === 'agentPresets') return { list: async () => [{ id: 'chat' }] };
+  },
+}, T.normalizeConfig({}), 'chat');
+check('buildInventory/buildEffective: rootRestricted omits CUA preview and completePrompt omits zero-tool MCP servers', () => {
+  const chatRole = inspectedInv.roles.find((r) => r.id === 'chat');
+  const stdRole = inspectedInv.roles.find((r) => r.id === 'standard');
+  eq(chatRole.rootRestricted, true, 'chat rootRestricted');
+  eq(chatRole.completePrompt, true, 'chat completePrompt');
+  eq(stdRole.rootRestricted, undefined, 'standard unrestricted');
+  eq(inspectedInv.roleTools.chat.map((t) => t.name), ['web_search'], 'chat omits read and cua_run_code');
+  ok(inspectedInv.roleTools.standard.some((t) => t.name === 'cua_run_code'), 'standard keeps cua_run_code');
+  eq(inspectedEff.visible, ['web_search'], 'effective visible');
+  eq(inspectedEff.servers, [], 'completePrompt clears effective MCP servers');
+});
+
+const rootFilteredAgent = makePromptAgent('chatLike');
+rootFilteredAgent.ctx.tools.toolCatalog = () => MCP_CATALOG;
+rootFilteredAgent.ctx.tools.agentToolCatalog = () => [MCP_CATALOG[0]];
+const rootFilteredBaseCtx = makePluginCtx([rootFilteredAgent]);
+const rootFilteredCtx = {
+  ...rootFilteredBaseCtx,
+  get(name) {
+    if (name === 'systemPrompt') {
+      return {
+        layers: {
+          global: { sections: new Map([['mcp:ida', []]]) },
+          chainLayers: () => [],
+        },
+      };
+    }
+    return rootFilteredBaseCtx.get(name);
+  },
+};
+T.applyAgentPolicy(rootFilteredCtx, rootFilteredAgent, T.normalizeConfig({}));
+const rootFilteredListener = rootFilteredAgent.__listeners[0]?.listener;
+const rootFilteredPrompt = typeof rootFilteredListener === 'function'
+  ? await rootFilteredListener(
+      { sections: [{ name: 'mcp:ida', text: '### MCP server: ida\n\nIDA.' }, { name: 'keep', text: 'ok' }] },
+      { scope: rootFilteredAgent, toolSet: { view: () => new Set(['read']) } },
+      async () => ({ sections: [{ name: 'mcp:ida', text: '### MCP server: ida\n\nIDA.' }, { name: 'keep', text: 'ok' }] }),
+    )
+  : null;
+check('applyAgentPolicy: root-filtered global MCP server hides its global prompt instructions', () => {
+  const view = T.readAgentState(rootFilteredAgent, T.POLICY_VIEW);
+  eq(view.serverTools.get('ida'), [], 'global MCP server recorded with empty admitted tools');
+  eq(rootFilteredPrompt?.sections.map((s) => s.name), ['keep'], 'global mcp:ida prompt suppressed');
+});
+
 /* ------------------------------- result -------------------------------- */
 
 console.log('---');

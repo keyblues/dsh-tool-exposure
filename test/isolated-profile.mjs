@@ -4,17 +4,44 @@ import { basename, dirname, join } from 'node:path';
 
 // Desktop integration only. Load the real provider without invoking any
 // desktop operations. CLI-only installations may omit the platform bundle.
-export function desktopCuaEntries(installed) {
-  if (process.platform !== 'win32' || !process.versions.electron) return [];
+export function platformCuaPackage(installed) {
+  const pkg = process.platform === 'win32'
+    ? '@deepseek-ai/dsh-cua-windows'
+    : process.platform === 'darwin'
+      ? '@deepseek-ai/dsh-cua-macos'
+      : null;
+  if (!pkg) return null;
   try {
-    installed.resolve('@deepseek-ai/dsh-cua-windows');
+    installed.resolve(pkg);
+    return pkg;
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND') throw error;
+    return null;
+  }
+}
+
+export function webAppShipsCua(installed) {
+  try {
+    installed.resolve('@deepseek-ai/dsh-web-app/cua.patch.yml');
+    return true;
+  } catch (error) {
+    if (error.code !== 'MODULE_NOT_FOUND' && error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error;
+    return false;
+  }
+}
+
+export function desktopCuaEntries(installed) {
+  const pkg = platformCuaPackage(installed);
+  if (!pkg) return [];
+  try {
+    installed.resolve('@deepseek-ai/dsh-computer-use');
   } catch (error) {
     if (error.code !== 'MODULE_NOT_FOUND') throw error;
     return [];
   }
   return [
     { id: 'live-cua-provider', name: '@deepseek-ai/dsh-computer-use' },
-    { id: 'live-cua', name: '@deepseek-ai/dsh-cua-windows', config: { agentPreset: 'ptc' } },
+    { id: 'live-cua', name: pkg, config: { agentPreset: 'ptc' } },
   ];
 }
 

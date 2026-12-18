@@ -2,14 +2,46 @@ import { ToolsService } from '@deepseek-ai/dsh-tools';
 import { createScope, scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope';
 import { providerFromContext, extensionRows, bundleProvider } from './providers.js';
 import { agentCuaTool, withCua } from './host/cua.js';
+import { optionalService } from './host/services.js';
 import { APPLIED, readAgentState } from './host/agents.js';
+
+const PROBE_NAME = '__dsh_tool_exposure_probe__';
+
+function hasCompletePrompt(systemPrompt, scope) {
+  try {
+    const layers = systemPrompt?.layers;
+    if (!layers?.global?.sections || typeof layers.chainLayers !== 'function') return false;
+    const sectionByName = new Map();
+    for (const layer of [layers.global, ...layers.chainLayers(scope)]) {
+      if (!layer?.sections || typeof layer.sections.entries !== 'function') continue;
+      for (const [name, entries] of layer.sections.entries()) {
+        if (Array.isArray(entries)) {
+          for (const entry of entries) sectionByName.set(name, entry?.definition ?? entry);
+        } else if (entries) {
+          sectionByName.set(name, entries?.definition ?? entries);
+        }
+      }
+    }
+    for (const section of sectionByName.values()) {
+      if (section?.complete === true) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 // DSH 0.2 resolves a ToolSet. DSH 0.3 captures a ToolStep from the selected
 // root's getAll(agent). Keep each host's native API and root selection intact.
 const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class extends ToolsService {
+  exposureRoots = new WeakMap();
+  exposureUnscoped = {};
+  rootProbe = null;
+
   // DSH 0.3 exempts a scope's own registrations from restrict(). Apply the
   // local CUA decision before both native and PTC roots read registrations.
   visible(scope) {
+    if (this.rootProbe && this.rootProbe.scope === scope) return this.rootProbe.candidates;
     const candidates = super.visible(scope);
     const hidden = readAgentState(scope, APPLIED)?.hiddenCua;
     if (hidden) candidates.delete(hidden);
@@ -17,8 +49,81 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
   }
 
   registered(name, scope) {
+    if (this.rootProbe && this.rootProbe.scope === scope) return this.rootProbe.candidates.get(name);
     if (readAgentState(scope, APPLIED)?.hiddenCua === name) return undefined;
     return super.registered(name, scope);
+  }
+
+  setRoot(registry) {
+    const ctx = this.ctx;
+    const key = scopeOf(ctx) ?? this.exposureUnscoped;
+    const record = { registry };
+    return ctx.effect(() => {
+      const previous = this.exposureRoots.get(key);
+      this.exposureRoots.set(key, record);
+      this.catalogRevision += 1;
+      this.presetCatalogs.clear();
+      let unset;
+      try {
+        unset = super.setRoot(registry);
+      } catch (error) {
+        if (this.exposureRoots.get(key) === record) {
+          if (previous === undefined) this.exposureRoots.delete(key);
+          else this.exposureRoots.set(key, previous);
+          this.catalogRevision += 1;
+          this.presetCatalogs.clear();
+        }
+        throw error;
+      }
+      return () => {
+        if (this.exposureRoots.get(key) === record) {
+          record.registry = undefined;
+          this.catalogRevision += 1;
+          this.presetCatalogs.clear();
+        }
+        return unset();
+      };
+    }, 'tool-exposure: root registration');
+  }
+
+  selectExposureRoot(scope) {
+    for (const key of [...scopeChainOf(scope), this.exposureUnscoped]) {
+      const record = this.exposureRoots.get(key);
+      if (record !== undefined) return { found: true, registry: record.registry };
+    }
+    return { found: false, registry: undefined };
+  }
+
+  filterByRoot(scope, records, extraNames = []) {
+    const { found, registry: root } = this.selectExposureRoot(scope);
+    if (!found) return { records, extra: new Set(extraNames), rootRestricted: false };
+    if (!root) throw new Error('Selected root tool registry is unavailable');
+    const candidates = new Map();
+    for (const [name, record] of records) candidates.set(name, record.definition);
+    for (const name of extraNames) {
+      if (!candidates.has(name)) candidates.set(name, { name, description: '' });
+    }
+    if (!candidates.has(PROBE_NAME)) candidates.set(PROBE_NAME, { name: PROBE_NAME, description: '' });
+    const previous = this.rootProbe;
+    this.rootProbe = { scope, candidates };
+    let offered;
+    try {
+      offered = typeof root.bindings === 'function' ? root.bindings(scope) : root.getAll(scope);
+    } finally {
+      this.rootProbe = previous;
+    }
+    if (typeof root.bindings !== 'function' && Array.isArray(offered) && offered.length === 1
+      && offered[0]?.name === 'run_code' && !records.has('run_code')) {
+      return { records, extra: new Set(extraNames), rootRestricted: false };
+    }
+    const allowed = new Set((Array.isArray(offered) ? offered : []).map(tool => tool?.name).filter(Boolean));
+    const kept = new Map();
+    for (const [name, record] of records) {
+      if (allowed.has(name)) kept.set(name, record);
+    }
+    const extra = new Set(extraNames.filter(name => allowed.has(name)));
+    const rootRestricted = kept.size < records.size || extra.size < extraNames.length || !allowed.has(PROBE_NAME);
+    return { records: kept, extra, rootRestricted };
   }
 
   getAll(scope) {
@@ -94,8 +199,8 @@ class ToolExposureRegistry extends StepTools {
     }, 'tool-exposure: tool registration');
   }
 
-  /** Read inherited registrations before restrictions and before adding local CUA. */
-  toolCatalog(scope, captured) {
+  /** Collect inherited registrations before restrictions, root filtering, and local CUA. */
+  collectRecords(scope, captured) {
     const records = new Map();
     for (const layer of [undefined, ...scopeChainOf(scope).slice(1).reverse()]) {
       for (const { source, provider } of this.exposureIncludes.get(layer) || []) {
@@ -103,6 +208,10 @@ class ToolExposureRegistry extends StepTools {
       }
       for (const [name, record] of this.exposureRecords.get(layer) || []) records.set(name, record);
     }
+    return records;
+  }
+
+  projectRecords(records) {
     return [...records].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([name, record]) => ({
       name,
       description: typeof record.definition.description === 'string' ? record.definition.description : '',
@@ -110,11 +219,25 @@ class ToolExposureRegistry extends StepTools {
     }));
   }
 
+  /** Read inherited registrations before restrictions and before adding local CUA. */
+  toolCatalog(scope, captured) {
+    let records = this.collectRecords(scope, captured);
+    if (scope !== undefined && typeof this.filterByRoot === 'function') {
+      records = this.filterByRoot(scope, records).records;
+    }
+    return this.projectRecords(records);
+  }
+
   /** Read the exact preset revision inherited by a live agent. */
   agentToolCatalog(agent, captured) {
     const scope = scopeOf(agent.ctx);
-    const inherited = this.toolCatalog(scope, captured);
-    return scope === agent ? withCua(inherited, agentCuaTool(agent.ctx, this, scope)) : inherited;
+    const records = this.collectRecords(scope, captured);
+    const cua = scope === agent ? agentCuaTool(agent.ctx, this, scope) : null;
+    if (typeof this.filterByRoot === 'function') {
+      const { records: filtered, extra } = this.filterByRoot(scope, records, cua ? [cua.name] : []);
+      return withCua(this.projectRecords(filtered), cua && extra.has(cua.name) ? cua : null);
+    }
+    return withCua(this.projectRecords(records), cua);
   }
 
   /** Preset rebinding can change this chain without a new tool registration. */
@@ -122,9 +245,15 @@ class ToolExposureRegistry extends StepTools {
     return scopeChainOf(scopeOf(agent.ctx));
   }
 
-  /** Bind a temporary read scope, retain no Session, and always release the binding. */
-  async presetToolCatalog(presets, id) {
-    const existing = this.presetCatalogs.get(id);
+  /** Expose the scope chain helper without requiring host modules to import dsh-scope. */
+  scopeChainOf(scope) {
+    return scopeChainOf(scope && typeof scope === 'object' ? (scopeOf(scope) ?? scope) : undefined);
+  }
+
+  /** Bind a temporary read scope, retain no Session, and inspect admitted tools and prompt flags. */
+  async inspectPreset(presets, id, extraNames = []) {
+    const cacheKey = extraNames.length ? JSON.stringify([id, ...extraNames]) : id;
+    const existing = this.presetCatalogs.get(cacheKey);
     if (existing?.revision === this.catalogRevision && existing.presets === presets) return existing.promise;
     const revision = this.catalogRevision;
     const promise = (async () => {
@@ -132,18 +261,33 @@ class ToolExposureRegistry extends StepTools {
       const scope = createScope(this.ctx, key);
       try {
         await presets.mount(scope.ctx, id);
-        return this.toolCatalog(key);
+        const records = this.collectRecords(key);
+        const { records: kept, extra, rootRestricted } = typeof this.filterByRoot === 'function'
+          ? this.filterByRoot(key, records, extraNames)
+          : { records, extra: new Set(extraNames), rootRestricted: false };
+        const completePrompt = hasCompletePrompt(optionalService(this.ctx, 'systemPrompt'), key);
+        return {
+          catalog: this.projectRecords(kept),
+          admittedExtra: extra,
+          rootRestricted,
+          completePrompt,
+        };
       } finally {
         await scope.dispose();
       }
     })();
     const cached = { revision, promise, presets };
-    this.presetCatalogs.set(id, cached);
+    this.presetCatalogs.set(cacheKey, cached);
     try {
       return await promise;
     } finally {
-      if (this.presetCatalogs.get(id) === cached) this.presetCatalogs.delete(id);
+      if (this.presetCatalogs.get(cacheKey) === cached) this.presetCatalogs.delete(cacheKey);
     }
+  }
+
+  /** Bind a temporary read scope, retain no Session, and always release the binding. */
+  async presetToolCatalog(presets, id) {
+    return (await this.inspectPreset(presets, id)).catalog;
   }
 }
 

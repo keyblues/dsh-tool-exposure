@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
 const clientSource = readFileSync(join(ROOT, 'client.js'), 'utf8');
-const hostSource = ['index.js', 'policy.js', ...['agents','prompts','catalog','config','http','services'].map(name => 'host/' + name + '.js')]
+const hostSource = ['index.js', 'policy.js', ...['agents','prompts','catalog','config','cua','http','services'].map(name => 'host/' + name + '.js')]
   .map(file => readFileSync(join(ROOT, file), 'utf8')).join('\n');
 
 let failures = 0;

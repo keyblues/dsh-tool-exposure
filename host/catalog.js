@@ -229,16 +229,26 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   const roleCatalogs = new Map();
   const global = globalCatalog ?? [];
   const preview = cuaPreview(ctx, global);
-  if (config.discovery && typeof tools.presetToolCatalog !== 'function') {
+  const canInspectPresets = typeof tools.inspectPreset === 'function' || typeof tools.presetToolCatalog === 'function';
+  if (config.discovery && !canInspectPresets) {
     diagnostics.push({ level: 'warn', text: '工具来源跟踪服务尚未加载；当前仅显示全局工具，来源记为未知。请通过插件管理安装完整组合包并重启 DSH。' });
   }
   for (const role of roles) {
     let catalog = global;
-    role.catalogComplete = globalCatalog !== null && !role.broken && typeof tools.presetToolCatalog === 'function';
-    if (!role.broken && presets && typeof tools.presetToolCatalog === 'function') {
+    role.catalogComplete = globalCatalog !== null && !role.broken && canInspectPresets;
+    if (!role.broken && presets && canInspectPresets) {
+      const cuaCandidate = preview ? preview(role.id) : null;
       try {
-        catalog = inheritedTools(await tools.presetToolCatalog(presets, role.id));
-        if (preview) catalog = withCua(catalog, preview(role.id));
+        if (typeof tools.inspectPreset === 'function') {
+          const info = await tools.inspectPreset(presets, role.id, cuaCandidate ? [cuaCandidate.name] : []);
+          catalog = inheritedTools(info.catalog);
+          if (cuaCandidate && info.admittedExtra.has(cuaCandidate.name)) catalog = withCua(catalog, cuaCandidate);
+          if (info.rootRestricted) role.rootRestricted = true;
+          if (info.completePrompt) role.completePrompt = true;
+        } else {
+          catalog = inheritedTools(await tools.presetToolCatalog(presets, role.id));
+          if (cuaCandidate) catalog = withCua(catalog, cuaCandidate);
+        }
       } catch (error) {
         role.catalogComplete = false;
         diagnostics.push({ level: 'error', text: `读取角色「${role.id}」的工具失败：${error instanceof Error ? error.message : String(error)}` });
@@ -256,8 +266,18 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
     for (const role of roles) role.catalogComplete = false;
     diagnostics.push({ level: 'warn', text: 'MCP 名单读取不完整，已暂停未匹配规则清理。' });
   }
-  const indexOf = items => buildToolIndex(config, items.map(tool => tool.name), items, serverNames);
+  const indexOf = (items, servers = serverNames) => buildToolIndex(config, items.map(tool => tool.name), items, servers);
   const indexes = new Map([...catalogs].map(items => [items, indexOf(items)]));
+  const completeIndexes = new Map();
+  const roleIndexOf = (items, completePrompt) => {
+    if (!completePrompt) return indexes.get(items);
+    let found = completeIndexes.get(items);
+    if (!found) {
+      found = indexOf(items, []);
+      completeIndexes.set(items, found);
+    }
+    return found;
+  };
   const globalIndex = indexes.get(global);
   const managed = new Set(globalIndex.managed);
   const groupMatches = new Map();
@@ -299,7 +319,7 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   // against the current draft and complete catalogs, never prunes on read.
   const roleViews = roles.map((role) => {
     const entry = roleEntryOf(config, role.id);
-    const roleIndex = config.discovery ? indexes.get(roleCatalogs.get(role.id)) : globalIndex;
+    const roleIndex = config.discovery ? roleIndexOf(roleCatalogs.get(role.id), role.completePrompt === true) : globalIndex;
     const policy = resolveRolePolicy(config, role.id, roleIndex);
     return {
       id: role.id,
@@ -308,6 +328,8 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
       isDefault: role.isDefault,
       broken: role.broken,
       catalogComplete: role.catalogComplete,
+      ...(role.rootRestricted ? { rootRestricted: true } : {}),
+      ...(role.completePrompt ? { completePrompt: true } : {}),
       configured: entry !== null,
       mode: policy.mode,
       groups: entry === null ? {} : entry.groups,
@@ -395,12 +417,21 @@ async function buildEffective(ctx, config, roleId) {
   const role = typeof roleId === 'string' && roleId !== '' ? roleId : null;
   const known = role === null ? false : roles.some((item) => item.id === role);
   const presets = optionalService(ctx, 'agentPresets');
-  if (config.discovery && typeof tools.presetToolCatalog === 'function') {
+  let completePrompt = false;
+  if (config.discovery && (typeof tools.inspectPreset === 'function' || typeof tools.presetToolCatalog === 'function')) {
     const preview = cuaPreview(ctx, catalog);
-    if (known && presets) catalog = inheritedTools(await tools.presetToolCatalog(presets, role));
-    if (preview) catalog = withCua(catalog, preview(role));
+    const cuaCandidate = preview ? preview(role) : null;
+    if (known && presets && typeof tools.inspectPreset === 'function') {
+      const info = await tools.inspectPreset(presets, role, cuaCandidate ? [cuaCandidate.name] : []);
+      catalog = inheritedTools(info.catalog);
+      if (cuaCandidate && info.admittedExtra.has(cuaCandidate.name)) catalog = withCua(catalog, cuaCandidate);
+      completePrompt = info.completePrompt === true;
+    } else {
+      if (known && presets) catalog = inheritedTools(await tools.presetToolCatalog(presets, role));
+      if (cuaCandidate) catalog = withCua(catalog, cuaCandidate);
+    }
   }
-  const serverNames = discoverMcpServers(ctx, [catalog]);
+  const serverNames = completePrompt ? [] : discoverMcpServers(ctx, [catalog]);
   const index = buildToolIndex(config, catalog.map((tool) => tool.name), catalog, serverNames);
   const policy = resolveRolePolicy(config, role, index);
   return {

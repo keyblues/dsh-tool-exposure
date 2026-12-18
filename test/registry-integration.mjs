@@ -246,8 +246,63 @@ try {
         assert.ok(ptc.renderSdk(next).includes('dynamic_note'));
         console.log('PASS registry: actual PTC root, SDK and per-step bindings follow mutable inclusions');
       } finally {
+        const ptcIdx = liveAgents.indexOf(ptcAgent);
+        if (ptcIdx >= 0) liveAgents.splice(ptcIdx, 1);
         await remove();
         await unset();
+      }
+
+      const chatScope = newScope();
+      const chatAllowed = new Set(['read']);
+      const chatBaseRoot = new pipeline.NativeToolRegistry();
+      const unsetChatRoot = chatScope.ctx.tools.setRoot({
+        register: chatBaseRoot.register.bind(chatBaseRoot),
+        include: chatBaseRoot.include.bind(chatBaseRoot),
+        get: (name, scope) => chatAllowed.has(name) ? chatBaseRoot.get(name, scope) : undefined,
+        getAll: scope => chatBaseRoot.getAll(scope).filter(tool => chatAllowed.has(tool.name)),
+      });
+      currentPresets.set('chatLike', chatScope.key);
+      presetIds.set(chatScope.key, 'chatLike');
+      const originalPresetList = presets.list;
+      presets.list = async () => [...await originalPresetList(), { id: 'chatLike', name: 'Chat Like' }];
+      let chatLikeAgent;
+      try {
+        const chatInspect = await tools.inspectPreset(presets, 'chatLike', ['cua_run_code']);
+        assert.deepEqual(chatInspect.catalog.map(tool => tool.name), ['read']);
+        assert.equal(chatInspect.admittedExtra.size, 0);
+        assert.equal(chatInspect.rootRestricted, true);
+        const reviewerInspect = await tools.inspectPreset(presets, 'reviewer', ['cua_run_code']);
+        assert.equal(reviewerInspect.rootRestricted, false);
+        assert.ok(reviewerInspect.admittedExtra.has('cua_run_code'));
+        assert.deepEqual((await tools.presetToolCatalog(presets, 'chatLike')).map(tool => tool.name), ['read']);
+
+        computerUse.providerName = 'dsh-cua';
+        const chatInv = await Host.buildInventory(root, Host.normalizeConfig({}));
+        const chatView = chatInv.roles.find(role => role.id === 'chatLike');
+        assert.equal(chatView?.rootRestricted, true);
+        assert.deepEqual(chatInv.roleTools.chatLike.map(tool => tool.name), ['read']);
+        const chatEff = await Host.buildEffective(root, Host.normalizeConfig({}), 'chatLike');
+        assert.deepEqual(chatEff.visible, ['read']);
+
+        chatLikeAgent = openAgent(chatScope.key).agent;
+        assert.deepEqual(await schemaNames(chatLikeAgent), [], 'unlisted=closed still applies on top of root allow-list');
+        Host.applyAgentPolicy(root, chatLikeAgent, Host.normalizeConfig({}), { force: true });
+        assert.deepEqual((await schemaNames(chatLikeAgent)).sort(), ['read']);
+        Host.applyAgentPolicy(root, chatLikeAgent, Host.normalizeConfig({
+          roles: { chatLike: { mode: 'open', groups: { '@plugin/dsh-example-notes': 'off' } } },
+        }), { force: true });
+        assert.deepEqual(await schemaNames(chatLikeAgent), []);
+        console.log('PASS registry: root-filtered presets project admitted tools only and support exposure rules');
+      } finally {
+        computerUse.providerName = undefined;
+        if (chatLikeAgent) {
+          const idx = liveAgents.indexOf(chatLikeAgent);
+          if (idx >= 0) liveAgents.splice(idx, 1);
+        }
+        presets.list = originalPresetList;
+        currentPresets.delete('chatLike');
+        presetIds.delete(chatScope.key);
+        await unsetChatRoot();
       }
     }
     const { agent: switching, binding } = openAgent(presetA.key);
@@ -418,11 +473,17 @@ try {
     const mcpScopeKey = {};
     const mcpScope = createScope(promptOwner, mcpScopeKey);
     const mcpAgent = Object.assign(mcpScopeKey, { ctx: mcpScope.ctx });
+    let activePresetImpl = { composedPreset: () => 'reviewer' };
+    let activeAgentsList = () => [mcpAgent];
     const disposeProvides = [
-      promptRoot.provide('agentPresets', { composedPreset: () => 'reviewer' }),
+      promptRoot.provide('agentPresets', {
+        composedPreset: (ctx) => activePresetImpl.composedPreset?.(ctx),
+        list: () => activePresetImpl.list?.(),
+        mount: (ctx, id) => activePresetImpl.mount?.(ctx, id),
+      }),
       promptRoot.provide('mcpManager', { list: () => servers.map((name) => ({ name })) }),
       promptRoot.provide('configEditor', { entries: () => [] }),
-      promptRoot.provide('agents', { list: () => [mcpAgent] }),
+      promptRoot.provide('agents', { list: () => activeAgentsList() }),
     ];
     async function assembleStep(agent = mcpAgent) {
       if (pipeline) return promptService.assemble({ scope: agent, toolStep: pipeline.ToolStep.capture(promptTools, agent) });
@@ -552,6 +613,139 @@ try {
       await promptPolicyFiber.inertia;
       assert.ok(!renderPrompt(await assembleStep()).includes('late-library'), 'reload restores prompt-only policies');
       console.log('PASS registry: prompt-only policy handles late servers and survives plugin reload');
+
+      if (pipeline) {
+        const completeKey = {};
+        const completeScope = createScope(promptOwner, completeKey);
+        const disposeCompleteSection = completeScope.ctx.get('systemPrompt').section({
+          name: 'persona', order: 0, text: 'Complete persona prompt.', complete: true,
+        });
+        const completePresets = {
+          list: async () => [{ id: 'complete', name: 'Complete' }],
+          async mount(ctx) {
+            bindScopeParent(scopeOf(ctx), completeKey);
+            return { id: 'complete' };
+          },
+        };
+        const prevPresetImpl = activePresetImpl;
+        activePresetImpl = completePresets;
+        try {
+          const info = await promptTools.inspectPreset(completePresets, 'complete');
+          assert.equal(info.completePrompt, true);
+          const completeInv = await Host.buildInventory(promptRoot, Host.normalizeConfig({}));
+          assert.equal(completeInv.roles[0].completePrompt, true);
+          const completeEff = await Host.buildEffective(promptRoot, Host.normalizeConfig({}), 'complete');
+          assert.deepEqual(completeEff.servers, []);
+          console.log('PASS registry: completePrompt detection omits zero-tool MCP prompt servers');
+        } finally {
+          activePresetImpl = prevPresetImpl;
+          disposeCompleteSection();
+          await completeScope.dispose();
+        }
+      }
+
+      let skillModule = null;
+      try {
+        skillModule = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-skill')).href);
+      } catch (error) {
+        if (error.code !== 'MODULE_NOT_FOUND') throw error;
+        console.log('SKIP skill filter integration: dsh-skill unavailable');
+      }
+      if (skillModule) {
+        await promptPolicyFiber.dispose();
+        promptPolicyFiber = undefined;
+        const { default: SkillRegistry } = skillModule;
+        const skillFiber = promptRoot.plugin(SkillRegistry, {});
+        for (let attempt = 0; attempt < 30 && !promptRoot.get('skills'); attempt += 1) await new Promise(setImmediate);
+        let skillOwner;
+        const skillOwnerFiber = promptRoot.plugin({ inject: ['skills'], apply(ctx) { skillOwner = ctx; } });
+        await skillOwnerFiber.inertia;
+        const skills = promptRoot.get('skills');
+        assert.ok(skills, 'real SkillRegistry mounted');
+        const removeCuaSkill = skills.register({
+          name: 'computer-use', description: 'Built-in CUA rules', source: 'runtime', provider: 'dsh-cua', content: 'CUA body',
+        });
+        const removeOtherSkill = skills.register({
+          name: 'other-skill', description: 'Other', source: 'runtime', provider: 'other', content: 'Other body',
+        });
+        const removeCuaTool = register(promptRoot, '@deepseek-ai/dsh-cua-windows', 'cua');
+        const openKey = {};
+        const openScope = createScope(promptOwner, openKey);
+        const openAgent = Object.assign(openKey, { ctx: openScope.ctx });
+        const projectPresetKey = {};
+        const projectPresetScope = createScope(skillOwner, projectPresetKey);
+        const removeProjectProvider = projectPresetScope.ctx.skills.registerProvider(() => ({
+          name: 'filesystem',
+          async list() {
+            return [{
+              name: 'computer-use', description: 'Project override', source: 'project-dsh', provider: 'filesystem',
+              invocation: { modelInvocable: true, userInvocable: true }, rank: 10, locator: 'proj',
+            }];
+          },
+          async get() {
+            return {
+              name: 'computer-use', description: 'Project override', source: 'project-dsh', provider: 'filesystem',
+              invocation: { modelInvocable: true, userInvocable: true }, content: 'Project CUA body',
+            };
+          },
+        }));
+        const projectAgentKey = {};
+        const projectAgentScope = createScope(promptOwner, projectAgentKey, { parent: projectPresetKey });
+        const projectAgent = Object.assign(projectAgentKey, { ctx: projectAgentScope.ctx });
+        const cuaRule = {
+          roles: {
+            reviewer: { mode: 'open', groups: { '@plugin/@deepseek-ai/dsh-cua-bundle': 'off' } },
+            openRole: { mode: 'open' },
+          },
+        };
+        const skillPresetMap = new Map([[mcpAgent, 'reviewer'], [openAgent, 'openRole'], [projectAgent, 'reviewer']]);
+        const prevSkillAgentsList = activeAgentsList;
+        const prevSkillPresetImpl = activePresetImpl;
+        activeAgentsList = () => [mcpAgent, openAgent, projectAgent];
+        activePresetImpl = { composedPreset: (ctx) => skillPresetMap.get(scopeOf(ctx)) };
+        const skillPolicyFiber = promptRoot.plugin(promptPlugin, cuaRule);
+        await skillPolicyFiber.inertia;
+        try {
+          Host.applyAgentPolicy(skillPolicyFiber.ctx, mcpAgent, Host.normalizeConfig(cuaRule), { force: true });
+          Host.applyAgentPolicy(skillPolicyFiber.ctx, openAgent, Host.normalizeConfig(cuaRule), { force: true });
+          Host.applyAgentPolicy(skillPolicyFiber.ctx, projectAgent, Host.normalizeConfig(cuaRule), { force: true });
+
+          const hiddenSnap = await skills.snapshot({ scope: mcpAgent });
+          assert.deepEqual(hiddenSnap.skills.map(s => s.name), ['other-skill']);
+          assert.deepEqual((await skills.list({ scope: mcpAgent })).map(s => s.name), ['other-skill']);
+          assert.equal(await skills.get('computer-use', { scope: mcpAgent }), undefined);
+          assert.equal((await skills.get('other-skill', { scope: mcpAgent }))?.name, 'other-skill');
+
+          assert.deepEqual((await skills.list({ scope: openAgent })).map(s => s.name), ['computer-use', 'other-skill']);
+          assert.equal((await skills.get('computer-use', { scope: openAgent }))?.provider, 'dsh-cua');
+
+          const projectList = await skills.list({ scope: projectAgent });
+          assert.deepEqual(projectList.map(s => s.name), ['computer-use', 'other-skill']);
+          assert.equal((await skills.get('computer-use', { scope: projectAgent }))?.provider, 'filesystem');
+
+          Host.liftAllRestrictions(skillPolicyFiber.ctx);
+          assert.deepEqual((await skills.list({ scope: mcpAgent })).map(s => s.name), ['computer-use', 'other-skill']);
+
+          Host.applyAgentPolicy(skillPolicyFiber.ctx, mcpAgent, Host.normalizeConfig(cuaRule), { force: true });
+          assert.equal(await skills.get('computer-use', { scope: mcpAgent }), undefined);
+          await skillPolicyFiber.dispose();
+          assert.equal((await skills.get('computer-use', { scope: mcpAgent }))?.provider, 'dsh-cua');
+          console.log('PASS registry: hiding CUA suppresses built-in computer-use skill without hiding project overrides');
+        } finally {
+          await skillPolicyFiber.dispose();
+          activePresetImpl = prevSkillPresetImpl;
+          activeAgentsList = prevSkillAgentsList;
+          await projectAgentScope.dispose();
+          removeProjectProvider();
+          await projectPresetScope.dispose();
+          await openScope.dispose();
+          await removeCuaTool.dispose();
+          removeOtherSkill();
+          removeCuaSkill();
+          await skillOwnerFiber.dispose();
+          await skillFiber.dispose();
+        }
+      }
     } finally {
       await promptPolicyFiber?.dispose();
       for (const dispose of disposeProvides.reverse()) dispose();
