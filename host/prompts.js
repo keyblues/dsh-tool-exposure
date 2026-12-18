@@ -160,6 +160,58 @@ function trackPromptOrigins(ctx) {
   });
 }
 
+function isCuaRuntimeSkill(skill) {
+  return skill?.name === 'computer-use' && skill?.provider === 'dsh-cua' && skill?.source === 'runtime';
+}
+
+function bindCuaSkillFilter(ctx, shouldHideCua) {
+  if (typeof ctx?.inject !== 'function' || typeof shouldHideCua !== 'function') return;
+  ctx.inject(['skills'], (owner) => {
+    const target = owner.skills?.[Symbol.for('cordis.original')] ?? owner.skills;
+    if (!target || typeof target.snapshot !== 'function' || typeof target.get !== 'function') return;
+    let active = true;
+    const hadOwnSnapshot = Object.hasOwn(target, 'snapshot');
+    const hadOwnGet = Object.hasOwn(target, 'get');
+    const prevSnapshot = target.snapshot;
+    const prevGet = target.get;
+    const wrappedSnapshot = async function snapshot(options) {
+      const result = await prevSnapshot.call(this, options);
+      if (!active || !shouldHideCua(options?.scope) || !Array.isArray(result?.skills)) return result;
+      const skills = result.skills.filter((skill) => !isCuaRuntimeSkill(skill));
+      return skills.length === result.skills.length ? result : { ...result, skills };
+    };
+    const wrappedGet = async function get(name, options) {
+      if (!active || name !== 'computer-use') return prevGet.call(this, name, options);
+      const result = await prevGet.call(this, name, options);
+      if (!result || !shouldHideCua(options?.scope) || !isCuaRuntimeSkill(result)) return result;
+      return undefined;
+    };
+    try {
+      target.snapshot = wrappedSnapshot;
+      target.get = wrappedGet;
+    } catch (error) {
+      active = false;
+      if (target.snapshot === wrappedSnapshot) {
+        if (hadOwnSnapshot) target.snapshot = prevSnapshot;
+        else delete target.snapshot;
+      }
+      console.warn(TAG, 'Unable to filter CUA runtime skill', error instanceof Error ? error.message : String(error));
+      return;
+    }
+    owner.effect(() => () => {
+      active = false;
+      if (target.snapshot === wrappedSnapshot) {
+        if (hadOwnSnapshot) target.snapshot = prevSnapshot;
+        else delete target.snapshot;
+      }
+      if (target.get === wrappedGet) {
+        if (hadOwnGet) target.get = prevGet;
+        else delete target.get;
+      }
+    }, 'tool-exposure: filter CUA runtime skill');
+  });
+}
+
 function promptListener(ctx, getView) {
   return async (assembly, context, next) => {
     // Capture both origin and policy before downstream listeners can rebind the agent.
@@ -170,4 +222,7 @@ function promptListener(ctx, getView) {
   };
 }
 
-export { filterMcpPresentation, rebuildResourceSection, toolVisibleInView, trackPromptOrigins, promptListener };
+export {
+  filterMcpPresentation, rebuildResourceSection, toolVisibleInView,
+  trackPromptOrigins, promptListener, isCuaRuntimeSkill, bindCuaSkillFilter,
+};

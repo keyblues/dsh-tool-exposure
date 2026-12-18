@@ -300,12 +300,15 @@ window.__ModuleLoader__.load({
         roleNoDescription: 'No description.',
         presetStandardName: 'Standard mode',
         presetStandardDescription: 'Work with code, files, and information. Suitable for most tasks, with search, editing, terminal commands, and other tools available as needed.',
+        presetChatName: 'Chat mode',
+        presetChatDescription: 'A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.',
         presetPtcName: 'PTC mode',
         presetPtcDescription: 'All Standard mode capabilities, with programmatic tool calling for batch processing and result analysis.',
         presetMinimalName: 'Minimal mode',
         presetMinimalDescription: 'Use terminal commands and image reading with context compaction to test basic capabilities.',
         presetCordisName: 'Creator mode',
         presetCordisDescription: 'Customize DSH through plugins, interface changes, tools, and agent presets.',
+        presetRestrictedHint: 'This preset limits its own allowed tools at the root registry. Only tools admitted by the preset are shown below.',
         baselineTitle: 'Default rule',
         baselineDescOpen: 'Tools are visible by default. Turn off individual tools or groups as needed.',
         baselineDescAllow: 'Tools are hidden by default. Only selected tools and groups are visible.',
@@ -449,12 +452,15 @@ window.__ModuleLoader__.load({
         roleNoDescription: '暂无说明。',
         presetStandardName: '标准模式',
         presetStandardDescription: '处理代码、文件和资料，适合大多数任务。Agent 会按需使用检索、编辑和终端等工具。',
+        presetChatName: '聊天模式',
+        presetChatDescription: '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
         presetPtcName: 'PTC 模式',
         presetPtcDescription: '包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。',
         presetMinimalName: '极简模式',
         presetMinimalDescription: 'Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。',
         presetCordisName: '创造模式',
         presetCordisDescription: '用对话定制 DSH：让 Agent 编写插件，添加新功能或界面；也能组合工具和提示词，创建自己的模式。',
+        presetRestrictedHint: '此预设在根注册表层限制了允许使用的工具，下方仅列出该预设允许的工具。',
         baselineTitle: '默认规则',
         baselineDescOpen: '工具默认可见，可单独关闭工具或分组。',
         baselineDescAllow: '工具默认隐藏，只开放你选择的工具或分组。',
@@ -598,7 +604,7 @@ window.__ModuleLoader__.load({
 
     // Same display contract as dsh-agent-preset-registry/display; no private Client imports.
     const BUILT_IN_PRESET_COPY = new Map([
-      ['standard', 'presetStandard'], ['ptc', 'presetPtc'],
+      ['standard', 'presetStandard'], ['chat', 'presetChat'], ['ptc', 'presetPtc'],
       ['minimal', 'presetMinimal'], ['cordis', 'presetCordis'],
     ]);
 
@@ -1395,17 +1401,18 @@ window.__ModuleLoader__.load({
         const valid = rows => (Array.isArray(rows) ? rows : []).filter(tool =>
           typeof tool?.name === 'string' && tool.name && tool.name !== 'run_code');
         const servers = (inventory.mcpServers ?? []).map(item => item?.name);
-        const make = rows => {
+        const make = (rows, roleServers = servers) => {
           const catalog = valid(rows);
-          const index = buildToolIndex(draft, catalog.map(tool => tool.name), catalog, servers);
+          const index = buildToolIndex(draft, catalog.map(tool => tool.name), catalog, roleServers);
           return { index, descriptions: new Map(catalog.map(tool => [tool.name, tool.description || ''])) };
         };
         const global = make(inventory.globalTools ?? inventory.tools);
         const roles = new Map();
         for (const role of inventory.roles ?? []) {
           if (typeof role?.id !== 'string' || !role.id) continue;
+          const roleServers = draft.discovery && role.completePrompt ? [] : servers;
           const rows = draft.discovery && Object.hasOwn(inventory.roleTools ?? {}, role.id) ? inventory.roleTools[role.id] : null;
-          roles.set(role.id, rows ? make(rows) : global);
+          roles.set(role.id, rows ? make(rows, roleServers) : (roleServers === servers ? global : make(inventory.globalTools ?? inventory.tools, roleServers)));
         }
         return { global, roles };
       }, [inventory, draft?.discovery, draft?.sources]);
@@ -2102,6 +2109,11 @@ window.__ModuleLoader__.load({
                   onChange: (value) => changeMode(activeRole.id, value),
                 }),
               ),
+
+              draft.discovery && activeRole.rootRestricted === true
+                ? h('div', { className: 'tx-row' },
+                  h('div', { className: 'tx-rowDesc' }, t('presetRestrictedHint')))
+                : null,
 
               // 工具组
               legacyOfficial ? h('div', { className: 'tx-row' },

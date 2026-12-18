@@ -321,6 +321,17 @@ function systemPromptOf(request) {
   return sections.join('\n\n');
 }
 
+function messagesTextOf(request) {
+  return (request.messages ?? [])
+    .filter((message) => message.role !== 'system')
+    .flatMap((message) => typeof message.content === 'string'
+      ? [message.content]
+      : Array.isArray(message.content)
+        ? message.content.map((part) => (typeof part?.text === 'string' ? part.text : ''))
+        : [])
+    .join('\n\n');
+}
+
 function assertUpstreamPolicy(request) {
   const prompt = systemPromptOf(request);
   const tools = toolNamesOf(request);
@@ -337,7 +348,7 @@ function assertUpstreamPolicy(request) {
   }
 }
 
-function assertClosedPolicy(request) {
+function assertClosedPolicy(request, expectNoCuaSkill = false) {
   const prompt = systemPromptOf(request);
   const tools = toolNamesOf(request);
   assert.ok(!prompt.includes('## MCP resource servers'), 'the whole server listing is gone');
@@ -347,6 +358,9 @@ function assertClosedPolicy(request) {
   assert.ok(!tools.has('mcp__fixture__docs__status'), 'no hidden-server tools remain');
   assert.ok(!tools.has('cua_run_code'), 'no agent-local CUA program remains');
   assert.ok(!prompt.includes('cua_run_code'), 'no hidden CUA program guidance remains');
+  if (expectNoCuaSkill) {
+    assert.ok(!messagesTextOf(request).includes('computer-use'), 'no hidden CUA skill remains');
+  }
   assert.ok(prompt.includes('DeepSeek Harness'), 'the rest of the system prompt is intact');
 }
 
@@ -360,11 +374,12 @@ try {
     } catch { /* diagnostics only */ }
     throw error;
   }
+  const upstreamHadCuaSkill = cuaEntries.length > 0 && messagesTextOf(upstream.request).includes('computer-use');
   console.log('PASS prompt live: the open fallback keeps the upstream MCP prompt pollution');
 
   const closed = await runHeadless('closed fallback', ['--patch', closeAllOverlay]);
   try {
-    assertClosedPolicy(closed.request);
+    assertClosedPolicy(closed.request, upstreamHadCuaSkill);
   } catch (error) {
     try {
       writeFileSync(join(tmpdir(), 'dsh-prompt-live-closed.json'), JSON.stringify(closed.request, null, 2));
@@ -376,8 +391,9 @@ try {
   assert.notEqual(closed.sessionId, upstream.sessionId, 'new sessions receive distinct snapshots');
   const resumed = await runHeadless('resume with default open configuration', ['--session-id', closed.sessionId]);
   assert.equal(resumed.sessionId, closed.sessionId, 'the new process resumes the same session');
-  assertClosedPolicy(resumed.request);
+  assertClosedPolicy(resumed.request, upstreamHadCuaSkill);
   if (cuaEntries.length) console.log('PASS prompt live: desktop CUA declaration and guidance follow open, closed and restored policies');
+  if (upstreamHadCuaSkill) console.log('PASS prompt live: hidden desktop CUA omits the built-in computer-use skill');
   console.log('PASS prompt live: reopening the same session preserves its tools and MCP prompt policy');
 } finally {
   await new Promise((closed) => mock.close(closed));

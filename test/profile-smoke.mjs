@@ -9,7 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { copyPluginToProfile, desktopCuaEntries, removeTestHome } from './isolated-profile.mjs';
+import { copyPluginToProfile, desktopCuaEntries, platformCuaPackage, removeTestHome, webAppShipsCua } from './isolated-profile.mjs';
 
 const run = promisify(execFile);
 const packageName = 'dsh-tool-exposure';
@@ -214,9 +214,20 @@ export function apply(ctx) {
 `);
     const { initProfile, readPluginMeta } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-app-boot')).href);
     const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-fixture-provider'];
-    const cuaEntries = options.packageSpec ? [] : desktopCuaEntries(installed);
+    const cuaPkg = options.packageSpec ? null : platformCuaPackage(installed);
+    const builtInCua = webAppShipsCua(installed);
+    const cuaEntries = cuaPkg && !builtInCua ? desktopCuaEntries(installed) : [];
     const terminalBundle = '@deepseek-ai/dsh-experimental-terminal-bundle';
-    if (cuaEntries.length) bundles.push(terminalBundle);
+    let terminalLoaded = false;
+    if (cuaPkg) {
+      try {
+        installed.resolve(terminalBundle);
+        bundles.push(terminalBundle);
+        terminalLoaded = true;
+      } catch (error) {
+        if (error.code !== 'MODULE_NOT_FOUND') throw error;
+      }
+    }
     const dependencies = { 'dsh-fixture-provider': options.packageSpec ? `link:${fixture}` : '1.0.0' };
     // Optional on-demand bundle. Load its registration only, without starting a subagent.
     const codexModules = !options.packageSpec && process.env.DSH_TEST_CODEX_MODULES;
@@ -270,6 +281,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const directServers = [directMcp('fixture-mcp-direct', 'fixture__docs')];
     directServers.push(...cuaEntries);
     const patches = [{ insert: directServers }];
+    if (cuaPkg && builtInCua) patches.push({ id: 'ui-cua', config: { enabled: true } });
     try {
       installed.resolve('@deepseek-ai/dsh-mcp-manager');
       patches.push({ id: 'mcp-manager', config: { servers: { 'fixture-archive': transport } } });
@@ -318,27 +330,32 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       assert.ok(!standard.some(tool => tool.name !== 'subagent_codex' && tool.source === '@plugin/' + codexBundle));
       console.log('PASS profile: Codex is separate from other subagent providers');
     }
-    if (cuaEntries.length) {
+    const installedVersion = JSON.parse(readFileSync(join(profile, 'node_modules', packageName, 'package.json'), 'utf8')).version;
+    const expectCua = Boolean(cuaPkg) || standard.some(tool => tool.name === 'cua_run_code');
+    if (expectCua) {
       const program = standard.find(tool => tool.name === 'cua_run_code');
       const raw = inventory.roleTools.ptc.find(tool => tool.name === 'cua');
       assert.equal(program?.source, '@plugin/@deepseek-ai/dsh-cua-bundle');
       assert.equal(raw?.source, program.source);
       assert.equal(raw.provider.packageMeta, program.provider.packageMeta);
-      const cuaMeta = inventory.providerMetadata[program.provider.packageMeta];
-      assert.equal(cuaMeta?.title?.zh, '自动电脑操作');
-      assert.match(cuaMeta?.icon ?? '', /^data:image\/svg\+xml;base64,/);
+      if (candidateActive || !/^1\.(?:[0-3]\.|4\.0(?:$|-))/.test(installedVersion)) {
+        const cuaMeta = inventory.providerMetadata[program.provider.packageMeta];
+        assert.equal(cuaMeta?.title?.zh, '自动电脑操作');
+        assert.match(cuaMeta?.icon ?? '', /^data:image\/svg\+xml;base64,/);
+      }
       assert.ok(!inventory.roleTools.ptc.some(tool => tool.name === 'cua_run_code'));
+      console.log('PASS profile: desktop CUA appears in the correct role catalogs before the first session');
+    }
+    if (terminalLoaded) {
       const terminals = standard.filter(tool => tool.source === '@plugin/' + terminalBundle);
       assert.ok(terminals.some(tool => tool.name === 'terminal_open'));
       assert.ok(terminals.some(tool => tool.name === 'user_terminal_list'));
       assert.ok(terminals.every(tool => tool.provider.plugin === terminalBundle));
       assert.ok(terminals.every(tool => tool.provider.extension), 'Plugin Manager matched the terminal bundle by Loader row');
       console.log('PASS profile: both terminal modules share one bundle switch for', terminals.length, 'tools');
-      console.log('PASS profile: desktop CUA appears in the correct role catalogs before the first session');
     }
     assert.ok(standard?.length > 1, 'real standard preset tools are present');
     // v1.4.0 already splits official extensions from the core tools.
-    const installedVersion = JSON.parse(readFileSync(join(profile, 'node_modules', packageName, 'package.json'), 'utf8')).version;
     const coreGroup = /^1\.[0-3]\./.test(installedVersion) ? '@official' : '@official/core';
     assert.ok(standard.some((tool) => tool.provider?.official && tool.source === coreGroup));
     const custom = standard.find((tool) => tool.name === 'profile_probe_custom');
@@ -370,6 +387,16 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     assert.equal(effectiveResponse.status, 200, JSON.stringify(effective));
     assert.deepEqual(effective.hidden, []);
     assert.equal(effective.visible.length, standard.length);
+    const chatRole = inventory.roles.find(role => role.id === 'chat');
+    if (candidateActive && chatRole?.rootRestricted) {
+      assert.deepEqual(inventory.roleTools.chat.map(tool => tool.name), ['web_fetch', 'web_search']);
+      assert.equal(chatRole.completePrompt, true);
+      const chatEffective = await (await fetch(`${origin}${routePath}/effective?role=chat`, { headers })).json();
+      assert.deepEqual(chatEffective.visible, ['web_fetch', 'web_search']);
+      assert.deepEqual(chatEffective.hidden, []);
+      assert.deepEqual(chatEffective.servers, []);
+      console.log('PASS profile: root-restricted chat preset shows only its admitted web tools');
+    }
     console.log('PASS profile: real DSH boot, peer sharing, official preset tools, and third-party source detection');
     if (options.onReady) {
       await options.onReady({ origin, launchUrl, taskHome, profile });
@@ -437,7 +464,9 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const mcpSave = await save({ ...drafts[0], configVersion: restored.body.configVersion });
     assert.equal(mcpSave.status, 200, JSON.stringify(mcpSave));
     const filtered = await (await fetch(`${origin}${routePath}/effective?role=standard`, { headers })).json();
-    assert.deepEqual(filtered.hidden, ['mcp__fixture__docs__lookup', 'mcp__fixture__docs__status']);
+    const cuaHidden = drafts[0].roles.standard.groups[cuaGroup] === 'off' && standard.some(tool => tool.name === 'cua_run_code');
+    const expectedHidden = [...(cuaHidden ? ['cua_run_code'] : []), 'mcp__fixture__docs__lookup', 'mcp__fixture__docs__status'].sort();
+    assert.deepEqual(filtered.hidden, expectedHidden);
     assert.ok(filtered.visible.includes('mcp__fixture-archive__lookup'));
     const expectedPromptVisibility = [
       { name: 'fixture-archive', visible: true },
@@ -466,6 +495,17 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       assert.deepEqual(effective.hidden, filtered.hidden);
       assert.deepEqual(effective.visible, filtered.visible);
       assert.deepEqual(effective.servers, expectedPromptVisibility);
+      if (expectCua) {
+        const upgradedProgram = upgraded.inventory.roleTools.standard.find(tool => tool.name === 'cua_run_code');
+        const upgradedCuaMeta = upgraded.inventory.providerMetadata[upgradedProgram?.provider?.packageMeta];
+        assert.equal(upgradedCuaMeta?.title?.zh, '自动电脑操作');
+        assert.match(upgradedCuaMeta?.icon ?? '', /^data:image\/svg\+xml;base64,/);
+      }
+      const upgradedChat = upgraded.inventory.roles.find(role => role.id === 'chat');
+      if (upgradedChat?.rootRestricted) {
+        assert.deepEqual(upgraded.inventory.roleTools.chat.map(tool => tool.name), ['web_fetch', 'web_search']);
+        assert.equal(upgradedChat.completePrompt, true);
+      }
       console.log('PASS package upgrade: DSH boots the candidate archive and retains the saved policy');
       if (options.rollbackArchive) {
         await stopHost();

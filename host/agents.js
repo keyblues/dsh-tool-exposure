@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildToolIndex, resolveRolePolicy } from '../policy.js';
 import { readSessionPolicy, sessionPolicyPath, writeSessionPolicy } from '../session-policy.js';
 import { TAG, optionalService, liveAgents } from './services.js';
-import { promptListener } from './prompts.js';
+import { promptListener, bindCuaSkillFilter } from './prompts.js';
 import { normalizeConfig } from './config.js';
 import { toolCatalogOf, discoverMcpServers } from './catalog.js';
 
@@ -191,6 +191,12 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   const servers = discoverMcpServers(ctx, [catalog]);
   const index = buildToolIndex(snapshot.config, names, catalog, servers);
   const policy = resolveRolePolicy(snapshot.config, roleId, index);
+  if (snapshot.config.discovery && typeof tools.toolCatalog === 'function') {
+    for (const tool of toolCatalogOf(tools, null, captured) ?? []) {
+      const server = tool.provider?.mcpServer;
+      if (server && !policy.serverTools.has(server)) policy.serverTools.set(server, []);
+    }
+  }
   // 自动发现覆盖所有继承工具。用 allow 让晚注册的工具在重算前保持隐藏。
   // 手工分组保留未匹配工具的宿主可见性，继续使用 deny。
   const allow = snapshot.config.discovery && policy.mode === 'allow';
@@ -335,7 +341,19 @@ function forceApply(ctx, config) {
   });
 }
 
+function shouldHideCuaForScope(ctx, scope) {
+  if (!scope || typeof scope !== 'object') return false;
+  const tools = optionalService(ctx, 'tools');
+  const chain = tools?.scopeChainOf?.(scope) ?? (scope.ctx ? tools?.agentToolScopeChain?.(scope) : undefined) ?? [scope];
+  for (const layer of chain) {
+    const view = readAgentState(layer, POLICY_VIEW);
+    if (view !== undefined) return view.hideCuaPrompt === true;
+  }
+  return false;
+}
+
 function bindAgents(ctx, config) {
+  bindCuaSkillFilter(ctx, (scope) => shouldHideCuaForScope(ctx, scope));
   ctx.on('agent/created', (payload) => {
     const agent = payload && payload.agent;
     if (!agent) return;
@@ -398,6 +416,6 @@ function bindAgents(ctx, config) {
 
 export {
   bindAgents, describeAgents, forceApply, applyAgentPolicy, liftAllRestrictions,
-  prepareLiveAgentPolicies, refreshAgentPolicies, attachAgentPromptFilter,
+  prepareLiveAgentPolicies, refreshAgentPolicies, attachAgentPromptFilter, shouldHideCuaForScope,
   readAgentState, setAgentState, APPLIED, LEGACY, PROMPT_FILTER, POLICY_VIEW, STARTED,
 };
