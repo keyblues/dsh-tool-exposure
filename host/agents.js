@@ -145,9 +145,11 @@ function captureInclusions(tools, chain) {
   const names = [];
   for (const scope of [undefined, ...chain.slice(1)]) {
     for (const { source } of tools.exposureIncludes.get(scope) ?? []) {
-      const tools = source.getAll();
-      captured.set(source, tools);
-      names.push(tools.map(tool => tool.name));
+      // A provider can offer a different subset to each agent without
+      // changing its unscoped catalog, including a shadow of a global name.
+      const entries = source.getAll(chain[0]);
+      captured.set(source, entries);
+      names.push(entries.map(tool => tool.name));
     }
   }
   return { captured, stamp: JSON.stringify(names) };
@@ -191,8 +193,9 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   const servers = discoverMcpServers(ctx, [catalog]);
   const index = buildToolIndex(snapshot.config, names, catalog, servers);
   const policy = resolveRolePolicy(snapshot.config, roleId, index);
-  if (snapshot.config.discovery && typeof tools.toolCatalog === 'function') {
-    for (const tool of toolCatalogOf(tools, null, captured) ?? []) {
+  if (snapshot.config.discovery && typeof tools.toolCatalog === 'function' && !tools.exposureRecords) {
+    // Older registries can return a root-filtered agent catalog.
+    for (const tool of toolCatalogOf(tools) ?? []) {
       const server = tool.provider?.mcpServer;
       if (server && !policy.serverTools.has(server)) policy.serverTools.set(server, []);
     }
@@ -202,9 +205,11 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   const allow = snapshot.config.discovery && policy.mode === 'allow';
   // Only inherited names are valid in a DSH allow list. A deny list can
   // include the local name and protects any inherited fallback of that name.
-  const localCua = catalog.find(tool => tool.agentLocal)?.name;
-  const hiddenCua = policy.hidden.has(localCua) ? localCua : undefined;
-  const mask = allow ? [...policy.visible].filter(name => name !== localCua) : [...policy.hidden];
+  const local = catalog.filter(tool => tool.agentLocal);
+  const localCua = local.find(tool => !tool.provider?.mcpServer)?.name;
+  const localNames = new Set(local.map(tool => tool.name));
+  const hiddenLocal = new Set([...localNames].filter(name => policy.hidden.has(name)));
+  const mask = allow ? [...policy.visible].filter(name => !localNames.has(name)) : [...policy.hidden];
   const signature = (roleId ?? '') + '|' + (allow ? 'allow:' : '') + mask.join(',');
   const replaceMask = !sameRegistry || previous.roleId !== roleId || previous.signature !== signature;
   let dispose = previous?.dispose ?? null;
@@ -232,7 +237,7 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
       /* 旧作用域可能已经销毁 */
     }
   }
-  setAgentState(agent, APPLIED, { signature, roleId, dispose, registry, revision, stamp, scopeChain, config: snapshot.config, hiddenCua });
+  setAgentState(agent, APPLIED, { signature, roleId, dispose, registry, revision, stamp, scopeChain, config: snapshot.config, hiddenLocal });
   // With agentPreset: false CUA registers the raw tool globally.
   policy.hideCuaPrompt = policy.hidden.has(localCua ?? 'cua');
   setAgentState(agent, POLICY_VIEW, policy);

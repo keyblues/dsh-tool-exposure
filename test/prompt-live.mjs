@@ -28,7 +28,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire, registerHooks } from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { copyPluginToProfile, desktopCuaEntries, removeTestHome } from './isolated-profile.mjs';
+import { mcpFixtureSource, copyPluginToProfile, desktopCuaEntries, removeTestHome } from './isolated-profile.mjs';
 
 const ownFile = fileURLToPath(import.meta.url);
 const project = dirname(dirname(ownFile));
@@ -122,30 +122,6 @@ await new Promise((ready) => mock.listen(0, '127.0.0.1', ready));
 const mockPort = mock.address().port;
 
 /* --------------------------- profile assembly --------------------------- */
-
-function mcpFixtureSource(label, instructions) {
-  return `const readline = require('node:readline');
-const inputSchema = { type: 'object', properties: {} };
-readline.createInterface({ input: process.stdin }).on('line', (line) => {
-  const { id, method, params } = JSON.parse(line);
-  if (id === undefined) return;
-  const results = {
-    initialize: {
-      protocolVersion: params?.protocolVersion,
-      capabilities: { tools: {} },
-      instructions: ${JSON.stringify(instructions)},
-      serverInfo: { name: ${JSON.stringify(label)}, version: '1.0.0' },
-    },
-    ping: {},
-    'tools/list': { tools: [{ name: 'lookup', inputSchema }, { name: 'status', inputSchema }] },
-  };
-  const reply = Object.hasOwn(results, method)
-    ? { result: results[method] }
-    : { error: { code: -32601, message: 'Method not found' } };
-  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...reply }) + '\\n');
-});
-`;
-}
 
 const docsFixture = join(fixtureDir, 'docs-server.cjs');
 const archiveFixture = join(fixtureDir, 'archive-server.cjs');

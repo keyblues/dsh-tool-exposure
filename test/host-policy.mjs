@@ -1300,6 +1300,8 @@ check('discoverMcpServers: manager、config 行与工具目录三来源合并', 
       if (name === 'configEditor') return {
         entries: () => [
           { options: { id: 'mcp-ida', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'ida' } } },
+          { options: { name: '@deepseek-ai/dsh-mcp-manager/server', config: { serverName: 'connector' } } },
+          { options: { name: '@deepseek-ai/dsh-mcp-manager/server', disabled: true, config: { serverName: 'disabled' } } },
           { options: { id: 'other', name: '@deepseek-ai/dsh-web', config: {} } },
           { options: { id: 'no-name', name: '@deepseek-ai/dsh-mcp-client', config: {} } },
         ],
@@ -1308,7 +1310,7 @@ check('discoverMcpServers: manager、config 行与工具目录三来源合并', 
     },
   };
   const catalogs = [[{ name: 'x', provider: { mcpServer: 'from-tools' } }]];
-  eq(T.discoverMcpServers(ctx, catalogs), ['from-tools', 'ida', 'managed'], 'merged, validated, sorted');
+  eq(T.discoverMcpServers(ctx, catalogs), ['connector', 'from-tools', 'ida', 'managed'], 'merged, validated, sorted');
   eq(T.discoverMcpServers({ get: () => undefined }, []), [], 'no sources means no servers');
 });
 
@@ -1378,6 +1380,15 @@ check('filterMcpPresentation: 按服务器裁剪 section，其余不动，输入
   ok(filtered.sections[1].text.endsWith('["yakit"].'), 'ida removed from the listing, yakit kept');
   eq(filtered.sections[1].interpolate, false, 'interpolate flag preserved');
   eq(assembly.sections.length, 4, 'input assembly untouched');
+});
+
+check('filterMcpPresentation: official connector guidance follows its server without removing unrelated text', () => {
+  const guide = { name: 'tencent-docs', text: 'Tools named `mcp__tencent-docs__*` come from the Tencent Docs plugin.' };
+  const unrelated = [{ name: 'tencent-docs', text: 'Local notes' }, { name: 'persona', text: guide.text }];
+  const assembly = { sections: [guide, ...unrelated, { name: 'mcp:tencent-docs:tools', text: 'catalog' }] };
+  const view = makeView({ servers: [['tencent-docs', false]] });
+  eq(T.filterMcpPresentation(assembly, view).sections, unrelated, 'only the connector sections are removed');
+  ok(T.filterMcpPresentation(assembly, makeView()) === assembly, 'open policy keeps all sections');
 });
 
 check('filterMcpPresentation: 无变化时原样返回同一对象', () => {

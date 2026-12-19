@@ -888,6 +888,7 @@ const restrictedInventory = await Host.buildInventory({
         ],
         admittedExtra: new Set(),
         rootRestricted: false,
+        scopedServers: ['preset_only'],
         completePrompt: false,
       };
     },
@@ -917,6 +918,7 @@ check('root-restricted preset saves tool policy cleanly', () => {
 click(nodesBy((node) => hasClass(node, 'tx-roleCard'))[1]);
 renderOnce();
 check('normal sibling role still shows zero-tool MCP group without restricted hint', () => {
+  if (!groupNames().includes('preset_only')) throw new Error('missing preset-only prompt group');
   if (!groupNames().includes('zero_tool')) throw new Error('zero-tool MCP group missing on standard role');
   if (texts().some((value) => value.includes('此预设在根注册表层限制了允许使用的工具'))) {
     throw new Error('rootRestricted hint leaked to unrestricted role');
@@ -1315,12 +1317,25 @@ renderOnce();
 click(currentSaveButton());
 await settle();
 check('global MCP: saving one server switch only affects tools in that group', () => {
-  if (!texts().includes('MCP 服务器 · 提示词已隐藏') || !texts().includes('MCP 服务器 · 提示词已开启')) throw new Error('prompt state missing');
+  if (!texts().includes('MCP 服务器 · 提示词已隐藏') || !texts().includes('MCP 服务器 · 允许显示提示词')) throw new Error('prompt state missing');
   const body = lastSavedDraft();
   if (body.roles.reviewer.groups['@mcp/ida'] !== 'off' || body.roles.reviewer.groups['@mcp/notes'] !== undefined) {
     throw new Error('wrong server group overrides');
   }
   if (namedSwitch('notes ·').props['aria-checked'] !== true) throw new Error('another server changed');
+});
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory(await automaticInventory({ reviewer: mcpCatalog }, Host.normalizeConfig({
+  roles: { reviewer: { mode: 'allow', tools: { mcp__notes__lookup: 'on' } } },
+})));
+check('MCP: tool-only exceptions do not make a disabled server look fully enabled', () => {
+  if (namedSwitch('notes ·').props['data-mixed'] !== 'true') throw new Error('tool-only exception looks fully enabled');
+  click(namedSwitch('notes ·'));
+  renderOnce();
+  if (!namedSwitch('notes ·').props['aria-checked'] || !texts().includes('MCP 服务器 · 允许显示提示词')) {
+    throw new Error('enabling a mixed server must enable its prompt and tools');
+  }
 });
 for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
 activePanelId = 'dsh-tool-exposure';

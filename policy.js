@@ -77,7 +77,7 @@ export function providerGroup(provider) {
 }
 
 /**
- * 官方基础工具合并，扩展按插件归组，全局 MCP 按服务器归组。其他工具优先匹配自定义组。
+ * 官方基础工具合并，扩展按插件归组，全局和预设内的 MCP 按服务器归组。其他工具优先匹配自定义组。
  * 关闭 discovery 时只使用自定义 sources 的第一个匹配组。
  *
  * @param {string[]} servers 已配置但可能没有工具的 MCP 服务器名；

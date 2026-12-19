@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { runProfileSmoke } from './profile-smoke.mjs';
+import { mcpFixtureSource } from './isolated-profile.mjs';
 
 const ownFile = fileURLToPath(import.meta.url);
 const desktopExe = process.env.DSH_NODE_EXECUTABLE || join(process.env.LOCALAPPDATA || '', 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe');
@@ -253,6 +254,28 @@ try {
       }
 
       const chatScope = newScope();
+      // An inclusion's full catalog may shadow a global name only for some viewers.
+      const dynamic = definition('notes_status');
+      const viewers = new Set();
+      const conditionalProvider = chatScope.ctx.extend({ [entryKey]: { options: { name: 'conditional-notes' } } });
+      const withdraw = conditionalProvider.tools.include({
+        get: (name, viewer) => name === dynamic.name && (!viewer || viewers.has(viewer)) ? dynamic : undefined,
+        getAll: viewer => !viewer || viewers.has(viewer) ? [dynamic] : [],
+      });
+      presetIds.set(chatScope.key, 'chatLike');
+      const conditionalAgent = openAgent(chatScope.key).agent;
+      Host.applyAgentPolicy(root, conditionalAgent, Host.normalizeConfig({
+        roles: { chatLike: { mode: 'open', groups: { '@plugin/dsh-example-notes': 'off' } } },
+        unlisted: 'closed',
+      }), { force: true });
+      assert.ok(!(await schemaNames(conditionalAgent)).includes(dynamic.name), 'inactive scope entry cannot unhide a global fallback');
+      viewers.add(conditionalAgent);
+      assert.ok((await schemaNames(conditionalAgent)).includes(dynamic.name), 'visible shadow follows its own provider');
+      viewers.clear();
+      assert.ok(!(await schemaNames(conditionalAgent)).includes(dynamic.name), 'losing a shadow restores the fallback policy');
+      await withdraw();
+      liveAgents.splice(liveAgents.indexOf(conditionalAgent), 1);
+      console.log('PASS registry: viewer-specific inclusions and same-name fallbacks keep their own provider rules');
       const chatAllowed = new Set(['read']);
       const chatBaseRoot = new pipeline.NativeToolRegistry();
       const unsetChatRoot = chatScope.ctx.tools.setRoot({
@@ -262,7 +285,6 @@ try {
         getAll: scope => chatBaseRoot.getAll(scope).filter(tool => chatAllowed.has(tool.name)),
       });
       currentPresets.set('chatLike', chatScope.key);
-      presetIds.set(chatScope.key, 'chatLike');
       const originalPresetList = presets.list;
       presets.list = async () => [...await originalPresetList(), { id: 'chatLike', name: 'Chat Like' }];
       let chatLikeAgent;
@@ -292,6 +314,17 @@ try {
           roles: { chatLike: { mode: 'open', groups: { '@plugin/dsh-example-notes': 'off' } } },
         }), { force: true });
         assert.deepEqual(await schemaNames(chatLikeAgent), []);
+        const stableRevision = tools.catalogRevision;
+        chatAllowed.add('notes_status');
+        assert.ok(!(await schemaNames(chatLikeAgent)).includes('notes_status'), 'a changing root cannot reveal a disabled plugin');
+        chatAllowed.delete('notes_status');
+        Host.applyAgentPolicy(root, chatLikeAgent, Host.normalizeConfig({
+          roles: { chatLike: { mode: 'allow', tools: { notes_status: 'on' } } },
+        }), { force: true });
+        assert.deepEqual(await schemaNames(chatLikeAgent), [], 'the plugin cannot override the root');
+        chatAllowed.add('notes_status');
+        assert.deepEqual(await schemaNames(chatLikeAgent), ['notes_status'], 'the same role follows newly admitted tools');
+        assert.equal(tools.catalogRevision, stableRevision);
         console.log('PASS registry: root-filtered presets project admitted tools only and support exposure rules');
       } finally {
         computerUse.providerName = undefined;
@@ -309,6 +342,7 @@ try {
     assert.ok(executable('notes_status', switching));
     const revision = tools.catalogRevision;
     binding.rebind(presetB.key);
+    if (pipeline) assert.equal(executable('notes_status', switching), undefined, 'direct lookup must observe a rebind before a list or change event');
     root.emit('tools/change');
     await new Promise(setImmediate);
     assert.equal(tools.catalogRevision, revision, 'rebinding need not register tools');
@@ -433,8 +467,12 @@ try {
   if (promptModules) {
     const [{ default: SystemPrompt, renderPrompt }, { default: McpResources }] = promptModules;
     const promptRoot = new Context();
-    // No persistent sessions in this assembly fixture.
-    if (pipeline) promptRoot.provide('sessionProjections', { register: async () => ({}) });
+    // Use DSH's real system-section reducer, isolated from Desktop history.
+    let admissions;
+    if (pipeline) promptRoot.provide('sessionProjections', { register: async definition => {
+      admissions = definition;
+      return { stateOf: session => session.state };
+    } });
     const promptFiber = promptRoot.plugin(SystemPrompt, {});
     for (let attempt = 0; attempt < 30 && !promptRoot.get('systemPrompt'); attempt += 1) await new Promise(setImmediate);
     const promptService = promptRoot.get('systemPrompt');
@@ -485,8 +523,8 @@ try {
       promptRoot.provide('configEditor', { entries: () => [] }),
       promptRoot.provide('agents', { list: () => activeAgentsList() }),
     ];
-    async function assembleStep(agent = mcpAgent) {
-      if (pipeline) return promptService.assemble({ scope: agent, toolStep: pipeline.ToolStep.capture(promptTools, agent) });
+    async function assembleStep(agent = mcpAgent, session) {
+      if (pipeline) return promptService.assemble({ scope: agent, session, toolStep: pipeline.ToolStep.capture(promptTools, agent) });
       const toolSet = await promptTools.resolve({ agent, signal: new AbortController().signal });
       try {
         return await promptService.assemble({ scope: agent, toolSet });
@@ -514,6 +552,29 @@ try {
       assert.ok(partial.includes('### MCP server: ida'), 'ida description kept');
       assert.ok(partial.includes('"ida"'), 'ida listed');
       assert.ok(!partial.includes('yakit'), 'yakit fully hidden');
+      if (pipeline) {
+        const session = { state: admissions.init(), surface: { nodes: [{}] } };
+        const commit = async () => {
+          const updates = (await assembleStep(mcpAgent, session)).systemUpdates();
+          for (const { message } of updates) {
+            session.state = admissions.apply(session.state, { type: 'system/message', data: { message } });
+          }
+          return updates;
+        };
+        const active = () => session.state.sections.map(s => s.name).filter(name => name.startsWith('mcp')).sort();
+        const expected = ['mcp-resource-servers', 'mcp:ida'];
+        await commit();
+        assert.deepEqual(active(), expected);
+        Host.applyAgentPolicy(promptRoot, mcpAgent, denyConfig, { force: true });
+        const retired = await commit();
+        assert.deepEqual(active(), [], 'removing a section must also retire its previously committed instructions');
+        assert.ok(!JSON.stringify(retired).includes('Fixture with tools.'));
+        assert.deepEqual(await commit(), [], 'a retirement is not repeated');
+        Host.applyAgentPolicy(promptRoot, mcpAgent, allowIda, { force: true });
+        await commit();
+        assert.deepEqual(active(), expected);
+        console.log('PASS registry: persistent prompt state retires hidden instructions once and restores them on re-enable');
+      }
       // A separate DSH restriction can remove a server's tools while its resources are still available.
       Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({}), { force: true });
       const removeExtraMask = mcpAgent.ctx.tools.restrict({ deny: [idaTool] });
@@ -537,6 +598,70 @@ try {
       }
       console.log('PASS registry: MCP prompts respect step tool admission and preserve available resource targets');
 
+      if (pipeline) {
+        const sample = (name) => ({
+          ...definition(name),
+          guidance: { section: 'shared-readers', order: 'TOOL_READ', text: names => 'Readers available: ' + names.join(', ') },
+        });
+        const removeA = promptTools.register(sample('reader_a'));
+        const removeB = promptTools.register(sample('reader_b'));
+        const readers = new Set(['reader_a']);
+        const native = new pipeline.NativeToolRegistry();
+        const restrictedAgent = {};
+        const restrictedScope = createScope(promptOwner, restrictedAgent);
+        restrictedAgent.ctx = restrictedScope.ctx;
+        restrictedAgent.ctx.tools.setRoot({
+          register: native.register.bind(native), include: native.include.bind(native),
+          get: (name, viewer) => readers.has(name) ? native.get(name, viewer) : undefined,
+          getAll: viewer => native.getAll(viewer).filter(tool => readers.has(tool.name)),
+        });
+        try {
+          Host.applyAgentPolicy(promptRoot, restrictedAgent, Host.normalizeConfig({}));
+          const first = await assembleStep(restrictedAgent);
+          assert.deepEqual(first.tools.map(t => t.name), ['reader_a']);
+          assert.ok(renderPrompt(first).includes('Readers available: reader_a') && !renderPrompt(first).includes('reader_b'));
+          readers.clear();
+          assert.ok(!renderPrompt(await assembleStep(restrictedAgent)).includes('Readers available'));
+          console.log('PASS registry: shared plugin guidance lists only tools declared in the current step');
+        } finally {
+          await restrictedScope.dispose();
+          await removeB();
+          await removeA();
+        }
+        const client = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-mcp-client')).href);
+        const manager = promptRoot.extend({ [entryKey]: { options: { name: '@deepseek-ai/dsh-mcp-manager' } } });
+        const fiber = manager.plugin(client, {
+          serverName: 'library', toolLoading: 'on-demand', failOnStartupError: true,
+          transport: 'stdio', command: process.execPath,
+          args: ['-e', mcpFixtureSource('library', 'Library instructions.')],
+          env: { ELECTRON_RUN_AS_NODE: '1' }, reconnect: { enabled: false },
+        });
+        try {
+          await fiber.await();
+          const loader = 'mcp__library__load_tools';
+          const loaded = 'mcp__library__lookup';
+          const setLibrary = (mode, value) => Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({
+            roles: { reviewer: { mode, groups: { '@mcp/library': value } } },
+          }), { force: true });
+          setLibrary('allow', 'on');
+          const initial = await assembleStep();
+          assert.deepEqual(initial.tools.map(t => t.name), [loader]);
+          assert.ok(renderPrompt(initial).includes('Library instructions.') && renderPrompt(initial).includes(loader));
+          await promptTools.get(loader, mcpAgent).execute({ tools: ['lookup'] }, { agent: mcpAgent });
+          setLibrary('open', 'off');
+          const hidden = await assembleStep();
+          assert.ok(!hidden.tools.some(t => t.name.startsWith('mcp__library__')));
+          assert.equal(promptTools.get(loaded, mcpAgent), undefined);
+          assert.ok(!renderPrompt(hidden).toLowerCase().includes('library'));
+          setLibrary('allow', 'on');
+          assert.deepEqual((await assembleStep()).tools.map(t => t.name).sort(), [loader, loaded].sort());
+          console.log('PASS registry: a real on-demand client hides loaded agent tools, loader, catalog and instructions together');
+        } finally {
+          await fiber.dispose();
+          Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({}), { force: true });
+        }
+      }
+
       const presetScopeKey = {};
       const presetScope = createScope(promptOwner, presetScopeKey);
       const scopedAgent = {};
@@ -548,6 +673,12 @@ try {
         const presetNote = 'Preset documentation for the scoped server.';
         const scopedPrompt = presetScope.ctx.get('systemPrompt');
         const disposePresetNote = serverSection('ida', presetNote, scopedPrompt);
+        const disposeNotes = serverSection('review-notes', 'Instructions only.', scopedPrompt);
+        const inspected = await promptTools.inspectPreset({
+          async mount(ctx) { bindScopeParent(scopeOf(ctx), presetScopeKey); },
+        }, 'reviewer');
+        assert.deepEqual(inspected.scopedServers, ['ida', 'review-notes']);
+        await disposeNotes();
         registerResource(presetScope.ctx, 'ida', 'Preset notes');
         let updateDuringAssembly = false;
         const updatedNote = 'Scoped documentation registered during the previous assembly.';
@@ -559,12 +690,32 @@ try {
           }
           return next();
         });
-        Host.applyAgentPolicy(promptRoot, scopedAgent, Host.normalizeConfig({}));
+        const duplicate = register(presetScope.ctx, '@deepseek-ai/dsh-mcp-client', idaTool, { serverName: 'ida' });
+        const extraGuidance = scopedPrompt.section({
+          name: 'ida', order: promptOrder, text: 'Connector guidance for mcp__ida__* tools.',
+        });
+        Host.applyAgentPolicy(promptRoot, scopedAgent, denyConfig);
+        const masked = await assembleStep(scopedAgent);
+        assert.ok(!masked.tools.some(tool => tool.name.startsWith('mcp__ida__')), 'hide both shadowing and additional preset tools');
+        assert.ok(!renderPrompt(masked).includes('ida'), 'hide the scoped instructions, resource listing and connector guidance');
+        Host.applyAgentPolicy(promptRoot, scopedAgent, Host.normalizeConfig({
+          roles: { reviewer: { mode: 'allow', groups: { '@mcp/ida': 'on' } } },
+        }), { force: true });
+        const admitted = await assembleStep(scopedAgent);
+        assert.deepEqual(admitted.tools.map(tool => tool.name).sort(), [idaTool, presetTool].sort());
+        assert.ok(renderPrompt(admitted).includes(presetNote) && renderPrompt(admitted).includes('mcp__ida__*'));
+        await extraGuidance();
+        await duplicate.dispose();
+        console.log('PASS registry: scoped MCP shadows follow both deny and allow rules in declarations and prompts');
+        Host.applyAgentPolicy(promptRoot, scopedAgent, Host.normalizeConfig({}), { force: true });
         scopedAgent.ctx.tools.restrict({ deny: [idaTool] });
 
         const scopedStep = await assembleStep(scopedAgent);
         assert.ok(scopedStep.tools.some((tool) => tool.name === presetTool), 'the preset tool is admitted');
         assert.ok(renderPrompt(scopedStep).includes(presetNote), 'the global tool does not control a shadowing preset section');
+        const maskScoped = scopedAgent.ctx.tools.restrict({ deny: [presetTool] });
+        assert.ok(!renderPrompt(await assembleStep(scopedAgent)).includes(presetNote), 'a scoped instruction follows its own tool admission');
+        await maskScoped();
         const resources = await listResources(scopedAgent, 'ida');
         assert.equal(resources.resources[0].name, 'Preset notes', 'the resource target is resolved by the preset scope');
 
