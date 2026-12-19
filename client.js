@@ -329,6 +329,7 @@ window.__ModuleLoader__.load({
         mcpServer: 'MCP server',
         promptShown: 'Prompt allowed',
         promptHidden: 'Prompt hidden',
+        deferredTool: 'On demand · requires {loader}. Counts above include registered tools only.',
         mcpPromptOnly: 'no tools · this switch also controls the server’s prompt text',
         automaticGroup: 'Detected from registrations',
         noGlobalTools: 'This role has no manageable tools.',
@@ -481,6 +482,7 @@ window.__ModuleLoader__.load({
         mcpServer: 'MCP 服务器',
         promptShown: '允许显示提示词',
         promptHidden: '提示词已隐藏',
+        deferredTool: '按需加载 · 需要先启用 {loader}。上方概览只统计已注册工具。',
         mcpPromptOnly: '无工具 · 开关同时控制该服务器的提示词',
         automaticGroup: '根据注册来源自动识别',
         noGlobalTools: '此角色暂无可管理的工具。',
@@ -1405,7 +1407,26 @@ window.__ModuleLoader__.load({
         const make = (rows, roleServers = servers) => {
           const catalog = valid(rows);
           const index = buildToolIndex(draft, catalog.map(tool => tool.name), catalog, roleServers);
-          return { index, descriptions: new Map(catalog.map(tool => [tool.name, tool.description || ''])) };
+          // Preview deferred switches without pretending their names are
+          // already registered, or changing the server's prompt decision.
+          const deferred = new Map();
+          const byGroup = new Map();
+          const descriptions = new Map(catalog.map(tool => [tool.name, tool.description || '']));
+          if (draft.discovery) for (const tool of catalog) {
+            if (!tool.provider?.mcpServer || !Array.isArray(tool.deferredTools)) continue;
+            const id = index.owner.get(tool.name);
+            if (!byGroup.has(id)) byGroup.set(id, []);
+            for (const name of tool.deferredTools) {
+              if (index.providers.has(name) || deferred.has(name)) continue;
+              byGroup.get(id).push(name);
+              deferred.set(name, tool.name);
+              descriptions.set(name, fill(t('deferredTool'), { loader: tool.name }));
+            }
+          }
+          for (const group of index.groups) {
+            group.switches = byGroup.has(group.id) ? group.tools.concat(byGroup.get(group.id)) : group.tools;
+          }
+          return { index, descriptions, deferred };
         };
         const global = make(inventory.globalTools ?? inventory.tools);
         const roles = new Map();
@@ -1427,7 +1448,7 @@ window.__ModuleLoader__.load({
         const matchProblem = draftProblemOf(draft);
         for (const role of inventory.roles ?? []) {
           if (!catalogs.roles.has(role?.id)) continue;
-          const { index } = catalogs.roles.get(role.id);
+          const { index, deferred } = catalogs.roles.get(role.id);
           const policy = resolveRolePolicy(rules, role.id, index);
           const { configured, visible, hidden } = policy;
           const overrides = roleEntryOf(rules, role.id);
@@ -1445,21 +1466,26 @@ window.__ModuleLoader__.load({
               }
             }
             // A switch to manual mode can leave installed tools temporarily unmanaged.
-            const inherited = !draft.discovery && Object.hasOwn(inventory.roleTools ?? {}, role.id)
-              ? new Set(inventory.roleTools[role.id].map(tool => tool.name)) : null;
+            const manualRows = !draft.discovery && (Object.hasOwn(inventory.roleTools ?? {}, role.id)
+              ? inventory.roleTools[role.id] : inventory.globalTools ?? inventory.tools);
+            const inherited = manualRows ? new Set(manualRows.flatMap(tool => [tool.name, ...(tool.deferredTools ?? [])])) : null;
             for (const [key, value] of Object.entries(overrides.tools)) {
-              if (index.providers.has(key) || inherited?.has(key)) continue;
+              if (index.providers.has(key) || deferred.has(key) || inherited?.has(key)) continue;
               inactive.push({ roleId: role.id, field: 'tools', key, value });
             }
+          }
+          const allowed = deferred.size ? new Set(visible) : visible;
+          for (const [name, loader] of deferred) {
+            if (isToolVisible(policy.mode, index.owner.get(loader), overrides, name)) allowed.add(name);
           }
           const groupState = Object.create(null);
           for (const group of index.groups) {
             let count = 0;
-            for (const name of group.tools) if (visible.has(name)) count++;
-            groupState[group.id] = { visible: count, total: group.tools.length };
+            for (const name of group.switches) if (allowed.has(name)) count++;
+            groupState[group.id] = { visible: count, total: group.switches.length };
           }
           roleViews[role.id] = {
-            index, ...policy, visibleList: [...visible], hiddenList: [...hidden], groupState,
+            index, ...policy, allowed, visibleList: [...visible], hiddenList: [...hidden], groupState,
           };
         }
         return { roles: roleViews, inactive, problems: matchProblem };
@@ -1752,10 +1778,10 @@ window.__ModuleLoader__.load({
         const label = (group.kind === 'plugin' || group.kind === 'official') && provider
           ? provider.bundleTitle : groupLabel(group.id, group.label);
         const groupMatch = label.toLowerCase().includes(query);
-        const matchingTools = group.tools.filter((name) => {
-          const visible = activeView?.visible.has(name) === true;
+        const matchingTools = group.switches.filter((name) => {
+          const visible = activeView?.allowed.has(name) === true;
           if (visibility === 'visible' && !visible || visibility === 'hidden' && visible) return false;
-          const source = providers.get(name);
+          const source = providers.get(view.deferred.get(name) ?? name);
           return groupMatch || [
             name, view.descriptions.get(name), source?.plugin, source?.module, source?.bundleTitle, source?.title,
           ].some((text) => typeof text === 'string' && text.toLowerCase().includes(query));
@@ -1849,7 +1875,7 @@ window.__ModuleLoader__.load({
                   detail ? h('span', { className: 'tx-groupSource', title: detail }, detail) : null,
                   detail ? h('span', { className: 'tx-dot' }, '·') : null,
                   !group.serverOnly
-                    ? h('span', { className: 'tx-groupCount' }, fill(t('groupTools'), { count: String(group.tools.length) }))
+                    ? h('span', { className: 'tx-groupCount' }, fill(t('groupTools'), { count: String(group.switches.length) }))
                     : null,
                   group.tools.length === 0 ? h('span', { className: 'tx-sectionMeta' }, emptyLabel) : null,
                 ),
@@ -1869,7 +1895,7 @@ window.__ModuleLoader__.load({
                 onChange: () => {
                   if (activeRole === null) return;
                   if (group.serverOnly) toggleServerGroup(activeRole.id, group.id);
-                  else toggleGroup(activeRole.id, group.id, group.tools);
+                  else toggleGroup(activeRole.id, group.id, group.switches);
                 },
               }),
             ),
@@ -1881,7 +1907,7 @@ window.__ModuleLoader__.load({
                 group.tools.length === 0
                   ? h('div', { className: 'tx-toolEmpty' }, emptyLabel)
                   : group.matchingTools.map((name) => {
-                      const provider = providers.get(name);
+                      const provider = providers.get(view.deferred.get(name) ?? name);
                       return h(
                         'div',
                         { key: name, className: 'tx-toolRow' },
@@ -1904,7 +1930,7 @@ window.__ModuleLoader__.load({
                           ),
                         ),
                         h(Switch, {
-                          checked: activeView !== null && activeView.visible.has(name),
+                          checked: activeView !== null && activeView.allowed.has(name),
                           disabled: locked || activeRole === null,
                           label: name,
                           onChange: () => {

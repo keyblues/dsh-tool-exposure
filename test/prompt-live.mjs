@@ -5,17 +5,14 @@
  * two real stdio MCP fixture servers (both sending instructions), and a local
  * mock model endpoint that records the exact request DSH sends.
  *
- * Headless sessions compose no agent preset (the runner creates a bare agent),
- * so the runs cover the unbound-role paths:
+ * The runner creates a bare agent. The final two cases also mount a custom
+ * preset before the first turn and exercise the official connector manager.
  *   - control run: the default open fallback reproduces the upstream pollution
  *     (server listing plus per-server instructions in the system prompt);
  *   - closed run: `unlisted: closed` hides every managed tool and every MCP
  *     prompt section, and the actual model request carries none of them.
  *   - resumed run: a new DSH process with the open default adopts that same
  *     closed session and keeps its original tools and prompt policy.
- *
- * Role-bound group policies over the real SystemPrompt assembly are covered by
- * test/registry-integration.mjs instead.
  *
  * Run: node test/prompt-live.mjs
  */
@@ -189,6 +186,41 @@ const closeAllOverlay = join(taskHome, 'close-all.yml');
 writeFileSync(closeAllOverlay, JSON.stringify([
   { id: 'tool-exposure', config: { unlisted: 'closed' } },
 ]));
+
+// Mount through the host's own registry. Wait for Settings-managed clients
+// just as the web host does before sending the first model request.
+function roleOverlay(mode) {
+  const hook = join(profile, 'node_modules', 'fixture-mount-role');
+  mkdirSync(hook, { recursive: true });
+  writeFileSync(join(hook, 'package.json'), JSON.stringify({ name: 'fixture-mount-role', type: 'module', main: 'index.js' }));
+  writeFileSync(join(hook, 'index.js'), `
+export const inject = ['agentPresets', 'mcpManager'];
+export function apply(ctx) {
+  ctx.on('agent/created', async ({ agent }) => {
+    await ctx.agentPresets.mount(agent.ctx, 'custom-review');
+    await ctx.mcpManager.whenSettled(AbortSignal.timeout(20000));
+  });
+}
+`);
+  const file = join(taskHome, mode + '.yml');
+  const groups = mode === 'allow'
+    ? { '@mcp/connector': 'on', '@mcp/role-only': 'on' }
+    : { '@mcp/connector': 'off', '@mcp/role-only': 'off' };
+  writeFileSync(file, JSON.stringify([
+    { insert: [
+      { id: 'fixture-manager', name: '@deepseek-ai/dsh-mcp-manager', config: { servers: { connector: transportFor(docsFixture) } } },
+      { id: 'fixture-role', name: '@deepseek-ai/dsh-agent-preset', config: {
+        id: 'custom-review', name: '自定义评审', plugins: [
+          { id: 'role-only-client', name: '@deepseek-ai/dsh-mcp-client',
+            config: { ...transportFor(archiveFixture), serverName: 'role-only', failOnStartupError: true } },
+        ],
+      } },
+      { id: 'mount-review', name: 'fixture-mount-role' },
+    ] },
+    { id: 'tool-exposure', config: { discovery: true, roles: { 'custom-review': { mode, groups } } } },
+  ]));
+  return file;
+}
 
 /* ------------------------------ one-shot run --------------------------- */
 
@@ -371,6 +403,21 @@ try {
   if (cuaEntries.length) console.log('PASS prompt live: desktop CUA declaration and guidance follow open, closed and restored policies');
   if (upstreamHadCuaSkill) console.log('PASS prompt live: hidden desktop CUA omits the built-in computer-use skill');
   console.log('PASS prompt live: reopening the same session preserves its tools and MCP prompt policy');
+  if (cliManifest.version.startsWith('0.3.')) {
+    for (const mode of ['allow', 'open']) {
+      const { request } = await runHeadless('custom role ' + mode, ['--patch', roleOverlay(mode)]);
+      const prompt = systemPromptOf(request);
+      const expected = mode === 'allow' ? ['connector', 'role-only'] : ['fixture-archive', 'fixture__docs'];
+      const names = [...toolNamesOf(request)].filter(name => name.startsWith('mcp__')).sort();
+      assert.deepEqual(names, expected.flatMap(server => ['lookup', 'status'].map(tool => 'mcp__' + server + '__' + tool)).sort());
+      for (const server of ['connector', 'role-only', 'fixture-archive', 'fixture__docs']) {
+        assert.equal(prompt.includes('### MCP server: ' + server + '\n'), expected.includes(server), server);
+      }
+      assert.equal(prompt.includes('## MCP resource servers'), mode === 'open');
+      if (mode === 'open') assert.ok(prompt.includes(JSON.stringify(expected)));
+      console.log('PASS prompt live: custom preset and official MCP manager in ' + mode + ' mode');
+    }
+  }
 } finally {
   await new Promise((closed) => mock.close(closed));
   // Windows can hold child-process handles for a while after exit.

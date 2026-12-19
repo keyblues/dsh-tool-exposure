@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isObject, MCP_SERVER_NAME, serverVisibleInView } from '../policy.js';
 import { TAG, optionalService } from './services.js';
 
@@ -104,6 +105,46 @@ function rebuildResourceSection(text, view, admittedTools) {
   return resourceSectionText(visibleTools, filtered);
 }
 
+// DSH renders raw MCP names in the catalog, but persists exceptions using
+// public tool names. Match dsh-mcp-client's normalization and length budget.
+function publicMcpName(server, raw) {
+  const name = 'mcp__' + server + '__' + raw;
+  if (/^[A-Za-z0-9_-]{1,64}$/.test(name)) return name;
+  const suffix = createHash('sha256').update(server + '\0' + raw).digest('hex').slice(0, 12);
+  return name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 51) + '_' + suffix;
+}
+
+function catalogTool(line, server) {
+  return line.startsWith('- ') ? publicMcpName(server, line.slice(2).split(': ', 1)[0]) : null;
+}
+
+// Only inspect the official loader's own catalog on preview scans. The names
+// are potential future registrations, never entries in an inherited allow list.
+export function deferredMcpTools(definition, server) {
+  if (!server || definition.name !== 'mcp__' + server + '__load_tools'
+    || definition.guidance?.section !== 'mcp:' + server + ':tools'
+    || typeof definition.guidance.text !== 'function') return undefined;
+  const text = definition.guidance.text();
+  if (typeof text !== 'string' || !text.startsWith('### On-demand tools from MCP server ' + server + '\n')) return undefined;
+  return text.split('\n').map(line => catalogTool(line, server)).filter(Boolean);
+}
+
+function filterLoaderCatalog(text, server, overrides) {
+  if (typeof text !== 'string' || !text || !overrides || !Object.keys(overrides).some(name =>
+    overrides[name] === 'off' && name.startsWith('mcp__' + server + '__'))) return text;
+  const lines = text.split('\n');
+  let kept = 0;
+  const filtered = lines.filter(line => {
+    const name = catalogTool(line, server);
+    if (!name) return true;
+    if (overrides[name] === 'off') return false;
+    kept++;
+    return true;
+  });
+  if (filtered.length === lines.length) return text;
+  return kept ? filtered.join('\n') : null;
+}
+
 const stepNames = new WeakMap();
 
 export function admittedToolNames(context) {
@@ -127,7 +168,7 @@ export function admittedToolNames(context) {
  * 裁剪一次组装结果中的 MCP section。只读不改输入对象；没有变化时原样返回。
  * 读取当轮绑定失败时仍按会话策略过滤。
  */
-function filterMcpPresentation(assembly, view, context, origins, incremental = false) {
+function filterMcpPresentation(assembly, view, context, origins, incremental = false, committed) {
   if (view === null || typeof view !== 'object' || !isObject(assembly) || !Array.isArray(assembly.sections)) {
     return assembly;
   }
@@ -180,13 +221,37 @@ function filterMcpPresentation(assembly, view, context, origins, incremental = f
       }
       continue;
     }
-    const candidates = origins?.get(name) === null ? view.serverTools?.get(server) : origins?.get(name);
+    // Connector naming guides can live in a separate plugin, outside the
+    // client's registration layer. They describe callable tools, not resources.
+    const candidates = origins?.get(name) === null || name === server
+      ? view.serverTools?.get(server) : origins?.get(name);
     if (server !== null && (!serverVisibleInView(view, server)
       || (admittedTools && candidates && !candidates.some(tool => admittedTools.has(tool))))) {
       hide(section);
       continue;
     }
+    if (server && name === 'mcp:' + server + ':tools') {
+      const text = filterLoaderCatalog(section.text, server, view.toolOverrides);
+      if (text !== section.text) {
+        if (text === null) hide(section);
+        else {
+          changed = true;
+          sections.push({ ...section, text });
+        }
+        continue;
+      }
+    }
     sections.push(section);
+  }
+  // A detached preset can stay installed. Its sections have no disposal
+  // event, and a restored session may have no record of their owner at all.
+  // Retire only known MCP contributions missing from the current assembly.
+  if (incremental && committed?.length) {
+    const present = new Set(sections.map(section => section?.name));
+    for (const section of committed) {
+      const { name, text } = section;
+      if (!present.has(name) && (name === RESOURCE_SECTION || sectionServer(name, text) !== null)) hide(section);
+    }
   }
   return changed ? { ...assembly, sections } : assembly;
 }
@@ -261,8 +326,9 @@ function promptListener(ctx, getView) {
     const systemPrompt = optionalService(ctx, 'systemPrompt');
     const origins = promptOrigins.get(context) ?? mcpPromptTools(context, systemPrompt, optionalService(ctx, 'tools'));
     const incremental = !!context?.session && typeof systemPrompt?.systemUpdates === 'function';
+    const committed = incremental ? systemPrompt.admission?.stateOf?.(context.session)?.sections : undefined;
     const result = await next();
-    return view ? filterMcpPresentation(result, view, context, origins, incremental) : result;
+    return view ? filterMcpPresentation(result, view, context, origins, incremental, committed) : result;
   };
 }
 

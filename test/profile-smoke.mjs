@@ -205,6 +205,10 @@ export function apply(ctx) {
     const reviewPlugins = options.packageSpec ? [] : [
       directMcp('review-archive', 'fixture-archive'),
       directMcp('review-notes', 'review-notes'),
+      ...(cli.version.startsWith('0.3.') ? [{
+        ...directMcp('review-lazy', 'review-lazy'),
+        config: { ...transport, serverName: 'review-lazy', failOnStartupError: true, toolLoading: 'on-demand' },
+      }] : []),
     ];
     writeFileSync(join(fixture, 'cordis.patch.yml'), `- insert:
     - id: fixture-provider
@@ -328,6 +332,13 @@ export function apply(ctx) {
       for (const server of ['fixture-archive', 'review-notes']) {
         const matches = reviewer.filter(tool => tool.name.startsWith(`mcp__${server}__`));
         assert.deepEqual(matches.map(tool => tool.source), [`@mcp/${server}`, `@mcp/${server}`]);
+      }
+      if (cli.version.startsWith('0.3.')) {
+        const lazy = reviewer.filter(tool => tool.source === '@mcp/review-lazy');
+        assert.deepEqual(lazy.map(tool => tool.name), ['mcp__review-lazy__load_tools']);
+        assert.deepEqual(lazy[0].deferredTools, ['mcp__review-lazy__lookup', 'mcp__review-lazy__status']);
+        assert.ok(!standard.some(tool => tool.source === '@mcp/review-lazy'));
+        console.log('PASS profile: custom role lists deferred MCP tools separately from the registered loader');
       }
       const preview = await (await fetch(origin + routePath + '/effective?role=review-assistant', { headers })).json();
       assert.ok(preview.servers.some(s => s.name === 'review-notes' && s.visible));

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { buildToolIndex, resolveRolePolicy } from '../policy.js';
+import { buildToolIndex, resolveRolePolicy, roleEntryOf } from '../policy.js';
 import { readSessionPolicy, sessionPolicyPath, writeSessionPolicy } from '../session-policy.js';
 import { TAG, optionalService, liveAgents } from './services.js';
 import { promptListener, bindCuaSkillFilter } from './prompts.js';
@@ -193,6 +193,8 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   const servers = discoverMcpServers(ctx, [catalog]);
   const index = buildToolIndex(snapshot.config, names, catalog, servers);
   const policy = resolveRolePolicy(snapshot.config, roleId, index);
+  // Deferred tools do not enter the registry until the agent calls load_tools.
+  if (snapshot.config.discovery) policy.toolOverrides = roleEntryOf(snapshot.config, roleId)?.tools;
   if (snapshot.config.discovery && typeof tools.toolCatalog === 'function' && !tools.exposureRecords) {
     // Older registries can return a root-filtered agent catalog.
     for (const tool of toolCatalogOf(tools) ?? []) {
