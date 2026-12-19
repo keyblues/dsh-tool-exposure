@@ -90,6 +90,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     },
     ping: {},
     'tools/list': { tools: [{ name: 'lookup', inputSchema }, { name: 'status', inputSchema }] },
+    'tools/call': { content: [{ type: 'text', text: ${JSON.stringify(label)} + '/' + params?.name }] },
   };
   const reply = Object.hasOwn(results, method)
     ? { result: results[method] }

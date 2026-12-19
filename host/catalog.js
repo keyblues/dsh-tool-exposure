@@ -7,6 +7,8 @@ import { cuaPreview, withCua } from './cua.js';
 function sameTool(a, b) {
   if (a === b) return true;
   if (a.name !== b.name || a.description !== b.description) return false;
+  if (a.deferredTools !== b.deferredTools && (a.deferredTools?.length !== b.deferredTools?.length
+    || a.deferredTools?.some((name, i) => name !== b.deferredTools[i]))) return false;
   const x = a.provider, y = b.provider;
   return x === y || (x?.plugin === y?.plugin && x?.module === y?.module && x?.official === y?.official
     && x?.extension === y?.extension && x?.mcpServer === y?.mcpServer && x?.baseUrl === y?.baseUrl);
@@ -75,7 +77,9 @@ function discoverMcpServers(ctx, catalogs = [], failures = []) {
   if (manager && typeof manager.list === 'function') {
     try {
       for (const row of manager.list() || []) {
-        if (isObject(row) && typeof row.name === 'string' && MCP_SERVER_NAME.test(row.name)) names.add(row.name);
+        // The manager retains disconnected instances even after Settings
+        // removes their configuration. Live registrations are collected above.
+        if (isObject(row) && row.configured !== false && typeof row.name === 'string' && MCP_SERVER_NAME.test(row.name)) names.add(row.name);
       }
     } catch (error) {
       failures.push(error);
@@ -353,6 +357,7 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   const project = (tool, index) => ({
     name: tool.name, source: index.owner.get(tool.name) ?? null,
     description: tool.description, provider: providerDisplay.project(tool.provider),
+    ...(tool.deferredTools?.length ? { deferredTools: tool.deferredTools } : {}),
   });
   const globalTools = global.map(tool => project(tool, globalIndex));
   // In the opt-in format a number refers to the global row at that position.

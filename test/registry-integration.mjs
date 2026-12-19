@@ -342,7 +342,13 @@ try {
     assert.ok(executable('notes_status', switching));
     const revision = tools.catalogRevision;
     binding.rebind(presetB.key);
-    if (pipeline) assert.equal(executable('notes_status', switching), undefined, 'direct lookup must observe a rebind before a list or change event');
+    const registered = pipeline ? tools.registrations : tools;
+    const listRegistered = () => pipeline ? registered.getAll(switching) : tools.definitions(switching);
+    assert.equal(registered.get('notes_status', switching), undefined, 'registration lookup observes the new role immediately');
+    binding.rebind(presetA.key);
+    assert.ok(listRegistered().some(t => t.name === 'notes_status'), 'registration list restores newly allowed tools');
+    binding.rebind(presetB.key);
+    assert.equal(executable('notes_status', switching), undefined, 'direct lookup must observe a rebind before a list or change event');
     root.emit('tools/change');
     await new Promise(setImmediate);
     assert.equal(tools.catalogRevision, revision, 'rebinding need not register tools');
@@ -553,7 +559,7 @@ try {
       assert.ok(partial.includes('"ida"'), 'ida listed');
       assert.ok(!partial.includes('yakit'), 'yakit fully hidden');
       if (pipeline) {
-        const session = { state: admissions.init(), surface: { nodes: [{}] } };
+        let session = { state: admissions.init(), surface: { nodes: [{}] } };
         const commit = async () => {
           const updates = (await assembleStep(mcpAgent, session)).systemUpdates();
           for (const { message } of updates) {
@@ -574,6 +580,31 @@ try {
         await commit();
         assert.deepEqual(active(), expected);
         console.log('PASS registry: persistent prompt state retires hidden instructions once and restores them on re-enable');
+        // Detach a live preset without disposing it, then restore the
+        // committed session in a new owner without the old registrations.
+        const oldKey = {};
+        const oldPreset = createScope(promptOwner, oldKey);
+        const link = bindScopeParent(mcpAgent, oldKey);
+        try {
+          const service = oldPreset.ctx.get('systemPrompt');
+          serverSection('old-preset', 'Old instructions', service);
+          service.section({ name: 'mcp:old-preset:tools', order: promptOrder, text: 'Old loader' });
+          service.section({ name: 'old-preset', order: promptOrder, text: 'Use mcp__old-preset__* tools.' });
+          service.section({ name: 'untouched', order: promptOrder, text: 'Other plugin' });
+          await commit();
+          assert.ok(active().includes('mcp:old-preset:tools'));
+          link.rebind({});
+          session = { ...session, state: structuredClone(session.state) };
+          const removed = await commit();
+          assert.deepEqual(active(), expected, 'detached preset must not leave committed MCP sections behind');
+          assert.ok(!session.state.sections.some(s => s.name === 'old-preset'));
+          assert.ok(session.state.sections.some(s => s.name === 'untouched'));
+          assert.ok(!JSON.stringify(removed).includes('Old instructions'));
+          assert.deepEqual(await commit(), []);
+        } finally {
+          await oldPreset.dispose();
+        }
+        console.log('PASS registry: a resumed session retires missing preset instructions and loader only once');
       }
       // A separate DSH restriction can remove a server's tools while its resources are still available.
       Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({}), { force: true });
@@ -644,10 +675,21 @@ try {
             roles: { reviewer: { mode, groups: { '@mcp/library': value } } },
           }), { force: true });
           setLibrary('allow', 'on');
+          assert.deepEqual(promptTools.toolCatalog().find(tool => tool.name === loader)?.deferredTools,
+            [loaded, 'mcp__library__status'], 'preview recognizes deferred names without registering them');
           const initial = await assembleStep();
           assert.deepEqual(initial.tools.map(t => t.name), [loader]);
           assert.ok(renderPrompt(initial).includes('Library instructions.') && renderPrompt(initial).includes(loader));
+          Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({
+            roles: { reviewer: { mode: 'open', tools: { [loaded]: 'off' } } },
+          }), { force: true });
+          const partialCatalog = renderPrompt(await assembleStep());
+          assert.ok(!partialCatalog.includes('- lookup'), 'a hidden on-demand tool must not be advertised before loading');
+          assert.ok(partialCatalog.includes('- status'), 'other on-demand tools remain available');
           await promptTools.get(loader, mcpAgent).execute({ tools: ['lookup'] }, { agent: mcpAgent });
+          Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({}));
+          assert.equal(promptTools.get(loaded, mcpAgent), undefined);
+          assert.ok(!renderPrompt(await assembleStep()).includes('- lookup'));
           setLibrary('open', 'off');
           const hidden = await assembleStep();
           assert.ok(!hidden.tools.some(t => t.name.startsWith('mcp__library__')));
@@ -655,6 +697,8 @@ try {
           assert.ok(!renderPrompt(hidden).toLowerCase().includes('library'));
           setLibrary('allow', 'on');
           assert.deepEqual((await assembleStep()).tools.map(t => t.name).sort(), [loader, loaded].sort());
+          const reply = await promptTools.get(loaded, mcpAgent).execute({}, { agent: mcpAgent, signal: AbortSignal.timeout(5000) });
+          assert.equal(reply.content[0].text, 'library/lookup', 'the re-enabled tool reaches the real stdio server');
           console.log('PASS registry: a real on-demand client hides loaded agent tools, loader, catalog and instructions together');
         } finally {
           await fiber.dispose();
@@ -704,6 +748,10 @@ try {
         const admitted = await assembleStep(scopedAgent);
         assert.deepEqual(admitted.tools.map(tool => tool.name).sort(), [idaTool, presetTool].sort());
         assert.ok(renderPrompt(admitted).includes(presetNote) && renderPrompt(admitted).includes('mcp__ida__*'));
+        const hideBoth = scopedAgent.ctx.tools.restrict({ deny: [idaTool, presetTool] });
+        const noTools = renderPrompt(await assembleStep(scopedAgent));
+        assert.ok(!noTools.includes('mcp__ida__*'), 'standalone connector guidance must follow actual tool admission');
+        await hideBoth();
         await extraGuidance();
         await duplicate.dispose();
         console.log('PASS registry: scoped MCP shadows follow both deny and allow rules in declarations and prompts');

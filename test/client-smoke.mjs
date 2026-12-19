@@ -1337,6 +1337,31 @@ check('MCP: tool-only exceptions do not make a disabled server look fully enable
     throw new Error('enabling a mixed server must enable its prompt and tools');
   }
 });
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+const loaderName = 'mcp__notes__load_tools';
+const lookupName = 'mcp__notes__lookup';
+await mountInventory(await automaticInventory({ reviewer: [
+  { name: loaderName, provider: { ...mcpBridge, mcpServer: 'notes' }, deferredTools: [lookupName, 'mcp__notes__status'] },
+] }, Host.normalizeConfig({ roles: { reviewer: { mode: 'open', tools: { [lookupName]: 'off' } } } })));
+check('MCP: deferred tools retain their rules without counting as active registrations', () => {
+  if (unmatched().length || namedSwitch('notes ·').props['data-mixed'] !== 'true') throw new Error('deferred override was treated as stale');
+  if (namedSwitch(lookupName) === undefined) click(nodesBy(node => hasClass(node, 'tx-groupMain'))[0]);
+  renderOnce();
+  if (namedSwitch(lookupName).props['aria-checked'] || !namedSwitch(loaderName).props['aria-checked']) throw new Error('wrong deferred switch');
+  if (!texts().some(text => text.includes('按需加载 · 需要先启用 ' + loaderName))) throw new Error('missing loader hint');
+  click(namedSwitch('notes ·'));
+  renderOnce();
+  if (!namedSwitch(lookupName).props['aria-checked']) throw new Error('group did not reset deferred override');
+  click(namedSwitch('mcp__notes__status'));
+  renderOnce();
+});
+click(currentSaveButton());
+await settle();
+check('MCP: deferred switches save using the public tool name', () => {
+  const tools = lastSavedDraft().roles.reviewer.tools;
+  if (tools[lookupName] !== undefined || tools.mcp__notes__status !== 'off') throw new Error('wrong saved exceptions');
+});
 for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
 activePanelId = 'dsh-tool-exposure';
 for (const cleanup of cleanups.toReversed()) cleanup();

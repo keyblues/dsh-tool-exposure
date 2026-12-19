@@ -3,7 +3,7 @@ import { createScope, scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope';
 import { providerFromContext, extensionRows, bundleProvider } from './providers.js';
 import { agentCuaTool, withCua } from './host/cua.js';
 import { optionalService } from './host/services.js';
-import { admittedToolNames, MCP_SECTION } from './host/prompts.js';
+import { admittedToolNames, deferredMcpTools, MCP_SECTION } from './host/prompts.js';
 import { APPLIED, readAgentState } from './host/agents.js';
 
 const PROBE_NAME = '__dsh_tool_exposure_probe__';
@@ -37,9 +37,25 @@ function inspectPrompt(systemPrompt, scope) {
   }
 }
 
+// Rebinding a role need not emit tools/change. Refresh even for a direct
+// registration read, without re-entering a provider or a captured step.
+class PolicyTools extends ToolsService {
+  resolving = new WeakSet();
+
+  beforeResolution(scope) {
+    if (!scope?.ctx || scopeOf(scope.ctx) !== scope || this.resolving.has(scope)) return;
+    this.resolving.add(scope);
+    try {
+      this.ctx.emit('dsh-tool-exposure/before-tool-resolution', scope);
+    } finally {
+      this.resolving.delete(scope);
+    }
+  }
+}
+
 // DSH 0.2 resolves a ToolSet. DSH 0.3 captures a ToolStep from the selected
 // root's getAll(agent). Keep each host's native API and root selection intact.
-const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class extends ToolsService {
+const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class extends PolicyTools {
   exposureRoots = new WeakMap();
   exposureUnscoped = {};
   rootProbe = null;
@@ -48,6 +64,7 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
   // local CUA and on-demand MCP decisions before native and PTC roots read registrations.
   visible(scope) {
     if (this.rootProbe && this.rootProbe.scope === scope) return this.rootProbe.candidates;
+    if (!this.callingRoot) this.beforeResolution(scope);
     const candidates = super.visible(scope);
     const hidden = readAgentState(scope, APPLIED)?.hiddenLocal;
     if (hidden) for (const name of hidden) candidates.delete(name);
@@ -56,6 +73,7 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
 
   registered(name, scope) {
     if (this.rootProbe && this.rootProbe.scope === scope) return this.rootProbe.candidates.get(name);
+    if (!this.callingRoot && !this.renderingGuidance) this.beforeResolution(scope);
     if (readAgentState(scope, APPLIED)?.hiddenLocal?.has(name)) return undefined;
     return super.registered(name, scope);
   }
@@ -67,7 +85,13 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
       const names = admittedToolNames(context);
       tools = tools.filter(tool => names.has(tool.name));
     }
-    return super.guidanceText(tools, guidance, context);
+    const previous = this.renderingGuidance;
+    this.renderingGuidance = true;
+    try {
+      return super.guidanceText(tools, guidance, context);
+    } finally {
+      this.renderingGuidance = previous;
+    }
   }
 
   setRoot(registry) {
@@ -142,18 +166,6 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
     return { records: kept, extra, rootRestricted };
   }
 
-  resolving = new WeakSet();
-
-  beforeResolution(scope) {
-    if (!scope?.ctx || scopeOf(scope.ctx) !== scope || this.resolving.has(scope)) return;
-    this.resolving.add(scope);
-    try {
-      this.ctx.emit('dsh-tool-exposure/before-tool-resolution', scope);
-    } finally {
-      this.resolving.delete(scope);
-    }
-  }
-
   get(name, scope) {
     this.beforeResolution(scope);
     return super.get(name, scope);
@@ -188,10 +200,25 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
       };
     }, 'tool-exposure: included registry');
   }
-} : class extends ToolsService {
+} : class extends PolicyTools {
+  get(name, scope, toolSet) {
+    if (!toolSet) this.beforeResolution(scope);
+    return super.get(name, scope, toolSet);
+  }
+
+  executable(name, scope, toolSet) {
+    if (!toolSet) this.beforeResolution(scope);
+    return super.executable(name, scope, toolSet);
+  }
+
+  definitions(scope, toolSet) {
+    if (!toolSet) this.beforeResolution(scope);
+    return super.definitions(scope, toolSet);
+  }
+
   async resolve(context) {
     context.signal.throwIfAborted();
-    this.ctx.emit('dsh-tool-exposure/before-tool-resolution', context.agent);
+    this.beforeResolution(context.agent);
     return super.resolve(context);
   }
 };
@@ -245,11 +272,13 @@ class ToolExposureRegistry extends StepTools {
     return records;
   }
 
-  projectRecords(records) {
+  projectRecords(records, preview = false) {
     return [...records].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).map(([name, record]) => ({
       name,
       description: typeof record.definition.description === 'string' ? record.definition.description : '',
       provider: bundleProvider(record.provider, this.extensionRows),
+      ...(preview && record.provider?.mcpServer
+        ? { deferredTools: deferredMcpTools(record.definition, record.provider.mcpServer) } : {}),
     }));
   }
 
@@ -259,7 +288,7 @@ class ToolExposureRegistry extends StepTools {
     if (scope !== undefined && typeof this.filterByRoot === 'function') {
       records = this.filterByRoot(scope, records).records;
     }
-    return this.projectRecords(records);
+    return this.projectRecords(records, true);
   }
 
   /** Apply the live mask to the full inherited registry. A root can change
@@ -309,7 +338,7 @@ class ToolExposureRegistry extends StepTools {
           ? this.filterByRoot(key, records, extraNames)
           : { records, extra: new Set(extraNames), rootRestricted: false };
         return {
-          catalog: this.projectRecords(kept),
+          catalog: this.projectRecords(kept, true),
           admittedExtra: extra,
           rootRestricted,
           ...inspectPrompt(optionalService(this.ctx, 'systemPrompt'), key),

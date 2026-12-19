@@ -1296,7 +1296,10 @@ check('resolveRolePolicy: serverPrompts 按组覆盖、工具可见性与 mode �
 check('discoverMcpServers: manager、config 行与工具目录三来源合并', () => {
   const ctx = {
     get(name) {
-      if (name === 'mcpManager') return { list: () => [{ name: 'managed' }, { name: 'bad name!' }, 'not-a-row'] };
+      if (name === 'mcpManager') return { list: () => [
+        { name: 'managed' }, { name: 'bad name!' }, 'not-a-row',
+        { name: 'removed', configured: false }, { name: 'offline', configured: true, status: { state: 'disconnected' } },
+      ] };
       if (name === 'configEditor') return {
         entries: () => [
           { options: { id: 'mcp-ida', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'ida' } } },
@@ -1310,7 +1313,7 @@ check('discoverMcpServers: manager、config 行与工具目录三来源合并', 
     },
   };
   const catalogs = [[{ name: 'x', provider: { mcpServer: 'from-tools' } }]];
-  eq(T.discoverMcpServers(ctx, catalogs), ['connector', 'from-tools', 'ida', 'managed'], 'merged, validated, sorted');
+  eq(T.discoverMcpServers(ctx, catalogs), ['connector', 'from-tools', 'ida', 'managed', 'offline'], 'merged, validated, sorted');
   eq(T.discoverMcpServers({ get: () => undefined }, []), [], 'no sources means no servers');
 });
 
@@ -1380,6 +1383,70 @@ check('filterMcpPresentation: 按服务器裁剪 section，其余不动，输入
   ok(filtered.sections[1].text.endsWith('["yakit"].'), 'ida removed from the listing, yakit kept');
   eq(filtered.sections[1].interpolate, false, 'interpolate flag preserved');
   eq(assembly.sections.length, 4, 'input assembly untouched');
+});
+
+check('MCP: on-demand catalog exceptions match normalized names and preserve unrelated entries', () => {
+  const long = 'x'.repeat(90);
+  const text = '### On-demand tools from MCP server api\n\n- search.v2: search with filters\n- ' + long + '\n- search';
+  const loader = { name: 'mcp__api__load_tools', guidance: { section: 'mcp:api:tools', text: () => text } };
+  const names = T.deferredMcpTools(loader, 'api');
+  eq(names, ['mcp__api__search_v2_2e4e09ac09b4', 'mcp__api__' + 'x'.repeat(41) + '_ea2e950bf5e4', 'mcp__api__search'], 'public names');
+  const assembly = { sections: [{ name: loader.guidance.section, text }] };
+  const view = makeView();
+  view.toolOverrides = { [names[0]]: 'off', [names[1]]: 'off' };
+  const partial = T.filterMcpPresentation(assembly, view);
+  eq(partial.sections[0].text, '### On-demand tools from MCP server api\n\n- search', 'one remaining entry');
+  view.toolOverrides[names[2]] = 'off';
+  eq(T.filterMcpPresentation(assembly, view).sections, [], 'no empty loader catalog');
+  eq(assembly.sections[0].text, text, 'shared source untouched');
+});
+
+check('MCP: 7776 combinations of role, server, per-tool and step admission rules', () => {
+  const loader = 'mcp__lib__load_tools';
+  const names = [loader, 'mcp__lib__lookup', 'mcp__lib__status', 'read_mcp_resource'];
+  const mcp = { plugin: '@deepseek-ai/dsh-mcp-client', official: true, mcpServer: 'lib' };
+  const shared = { plugin: '@deepseek-ai/dsh-mcp-resources', official: true };
+  const catalog = names.map((name, i) => ({ name, provider: i === 3 ? shared : mcp }));
+  const index = T.buildToolIndex(T.normalizeConfig({}), names, catalog);
+  const assembly = { sections: [
+    { name: 'mcp:lib', text: 'Instructions' },
+    { name: 'mcp:lib:tools', text: '### On-demand tools from MCP server lib\n\n- lookup: Find\n- status: Check' },
+    { name: 'mcp-resource-servers', text: UPSTREAM_RESOURCE_TEXT.replace('["ida","yakit"]', '["lib"]') },
+    { name: 'lib', text: 'Use mcp__lib__*' },
+  ] };
+  const original = structuredClone(assembly);
+  const origins = new Map([['mcp:lib', [loader]], ['mcp:lib:tools', [loader]]]);
+  const resolve = (value, fallback) => value === undefined ? fallback : value === 'on';
+  const choices = [undefined, 'on', 'off'];
+  let checked = 0;
+  for (const mode of ['open', 'allow']) for (const group of choices) {
+    const enabled = resolve(group, mode === 'open');
+    for (const load of choices) for (const lookup of choices) for (const status of choices) for (const resource of choices) {
+      const flags = [load, lookup, status, resource];
+      const tools = Object.fromEntries(names.map((name, i) => [name, flags[i]]));
+      const config = T.normalizeConfig({ roles: { r: { mode, groups: { '@mcp/lib': group }, tools } } });
+      const view = T.resolveRolePolicy(config, 'r', index);
+      view.toolOverrides = config.roles.r.tools;
+      const allowed = flags.map((value, i) => resolve(value, i === 3 ? mode === 'open' : enabled));
+      assert.deepEqual([...view.visible], names.filter((_, i) => allowed[i]));
+      for (let mask = 0; mask < 16; mask++) {
+        const admitted = allowed.map((value, i) => value && Boolean(mask & (1 << i)));
+        const context = { toolStep: { declarations: catalog.filter((_, i) => admitted[i]) } };
+        const result = T.filterMcpPresentation(assembly, view, context, origins);
+        const sections = new Map(result.sections.map(s => [s.name, s.text]));
+        const list = sections.get('mcp:lib:tools') ?? '';
+        const scenario = JSON.stringify({ mode, group, flags, mask });
+        assert.equal(sections.has('mcp:lib'), enabled && admitted[0], scenario);
+        assert.equal(sections.has('lib'), enabled && admitted.slice(0, 3).some(Boolean), scenario);
+        assert.equal(list.includes('- lookup'), enabled && admitted[0] && allowed[1], scenario);
+        assert.equal(list.includes('- status'), enabled && admitted[0] && allowed[2], scenario);
+        assert.equal(sections.has('mcp-resource-servers'), enabled && allowed.slice(0, 3).some(Boolean) && admitted[3], scenario);
+        checked++;
+      }
+    }
+  }
+  assert.equal(checked, 7776);
+  assert.deepEqual(assembly, original);
 });
 
 check('filterMcpPresentation: official connector guidance follows its server without removing unrelated text', () => {
