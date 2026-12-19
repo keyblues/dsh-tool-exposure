@@ -87,7 +87,8 @@ function discoverMcpServers(ctx, catalogs = [], failures = []) {
     try {
       for (const entry of editor.entries() || []) {
         const options = entry && typeof entry === 'object' ? entry.options : undefined;
-        if (options?.name !== '@deepseek-ai/dsh-mcp-client') continue;
+        if (options?.disabled || (options?.name !== '@deepseek-ai/dsh-mcp-client'
+          && options?.name !== '@deepseek-ai/dsh-mcp-manager/server')) continue;
         const server = options?.config?.serverName;
         if (typeof server === 'string' && MCP_SERVER_NAME.test(server)) names.add(server);
       }
@@ -245,6 +246,7 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
           if (cuaCandidate && info.admittedExtra.has(cuaCandidate.name)) catalog = withCua(catalog, cuaCandidate);
           if (info.rootRestricted) role.rootRestricted = true;
           if (info.completePrompt) role.completePrompt = true;
+          if (info.scopedServers?.length) role.scopedServers = info.scopedServers;
         } else {
           catalog = inheritedTools(await tools.presetToolCatalog(presets, role.id));
           if (cuaCandidate) catalog = withCua(catalog, cuaCandidate);
@@ -261,7 +263,9 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   // policy counts and serialization. Source ownership is specific to a preset.
   const catalogs = new Set([global, ...roleCatalogs.values()]);
   const failures = [];
-  const serverNames = discoverMcpServers(ctx, catalogs, failures);
+  // Each role's own tools create their MCP groups automatically. Feeding a
+  // union to every role would also create phantom zero-tool groups elsewhere.
+  const serverNames = discoverMcpServers(ctx, [global], failures);
   if (failures.length) {
     for (const role of roles) role.catalogComplete = false;
     diagnostics.push({ level: 'warn', text: 'MCP 名单读取不完整，已暂停未匹配规则清理。' });
@@ -269,8 +273,11 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   const indexOf = (items, servers = serverNames) => buildToolIndex(config, items.map(tool => tool.name), items, servers);
   const indexes = new Map([...catalogs].map(items => [items, indexOf(items)]));
   const completeIndexes = new Map();
-  const roleIndexOf = (items, completePrompt) => {
-    if (!completePrompt) return indexes.get(items);
+  const roleIndexOf = (items, role) => {
+    if (!role.completePrompt) {
+      if (!role.scopedServers) return indexes.get(items);
+      return indexOf(items, [...serverNames, ...role.scopedServers]);
+    }
     let found = completeIndexes.get(items);
     if (!found) {
       found = indexOf(items, []);
@@ -319,7 +326,7 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   // against the current draft and complete catalogs, never prunes on read.
   const roleViews = roles.map((role) => {
     const entry = roleEntryOf(config, role.id);
-    const roleIndex = config.discovery ? roleIndexOf(roleCatalogs.get(role.id), role.completePrompt === true) : globalIndex;
+    const roleIndex = config.discovery ? roleIndexOf(roleCatalogs.get(role.id), role) : globalIndex;
     const policy = resolveRolePolicy(config, role.id, roleIndex);
     return {
       id: role.id,
@@ -330,6 +337,7 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
       catalogComplete: role.catalogComplete,
       ...(role.rootRestricted ? { rootRestricted: true } : {}),
       ...(role.completePrompt ? { completePrompt: true } : {}),
+      ...(role.scopedServers && !role.completePrompt ? { scopedServers: role.scopedServers } : {}),
       configured: entry !== null,
       mode: policy.mode,
       groups: entry === null ? {} : entry.groups,
@@ -411,13 +419,15 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
 /** 某角色（或未配置角色）的最终可见清单，供页面预览与验收。 */
 async function buildEffective(ctx, config, roleId) {
   const tools = ctx.tools;
-  let catalog = toolCatalogOf(tools);
-  if (!catalog) throw new Error('Unable to read the tool catalog');
+  const global = toolCatalogOf(tools);
+  if (!global) throw new Error('Unable to read the tool catalog');
+  let catalog = global;
   const roles = await listRoles(ctx);
   const role = typeof roleId === 'string' && roleId !== '' ? roleId : null;
   const known = role === null ? false : roles.some((item) => item.id === role);
   const presets = optionalService(ctx, 'agentPresets');
   let completePrompt = false;
+  let scopedServers = [];
   if (config.discovery && (typeof tools.inspectPreset === 'function' || typeof tools.presetToolCatalog === 'function')) {
     const preview = cuaPreview(ctx, catalog);
     const cuaCandidate = preview ? preview(role) : null;
@@ -426,12 +436,13 @@ async function buildEffective(ctx, config, roleId) {
       catalog = inheritedTools(info.catalog);
       if (cuaCandidate && info.admittedExtra.has(cuaCandidate.name)) catalog = withCua(catalog, cuaCandidate);
       completePrompt = info.completePrompt === true;
+      scopedServers = info.scopedServers ?? [];
     } else {
       if (known && presets) catalog = inheritedTools(await tools.presetToolCatalog(presets, role));
       if (cuaCandidate) catalog = withCua(catalog, cuaCandidate);
     }
   }
-  const serverNames = completePrompt ? [] : discoverMcpServers(ctx, [catalog]);
+  const serverNames = completePrompt ? [] : [...new Set([...discoverMcpServers(ctx, [global, catalog]), ...scopedServers])].sort();
   const index = buildToolIndex(config, catalog.map((tool) => tool.name), catalog, serverNames);
   const policy = resolveRolePolicy(config, role, index);
   return {

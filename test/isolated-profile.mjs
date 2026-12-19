@@ -74,3 +74,27 @@ export function removeTestHome(taskHome, prefix) {
   if (process.platform === 'win32') unlinkProfileLinks(target);
   rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
+
+export function mcpFixtureSource(label, instructions) {
+  return `const readline = require('node:readline');
+const inputSchema = { type: 'object', properties: {} };
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  const results = {
+    initialize: {
+      protocolVersion: params?.protocolVersion,
+      capabilities: { tools: {} },
+      instructions: ${JSON.stringify(instructions)},
+      serverInfo: { name: ${JSON.stringify(label)}, version: '1.0.0' },
+    },
+    ping: {},
+    'tools/list': { tools: [{ name: 'lookup', inputSchema }, { name: 'status', inputSchema }] },
+  };
+  const reply = Object.hasOwn(results, method)
+    ? { result: results[method] }
+    : { error: { code: -32601, message: 'Method not found' } };
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...reply }) + '\\n');
+});
+`;
+}

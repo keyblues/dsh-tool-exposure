@@ -9,7 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { copyPluginToProfile, desktopCuaEntries, platformCuaPackage, removeTestHome, webAppShipsCua } from './isolated-profile.mjs';
+import { mcpFixtureSource, copyPluginToProfile, desktopCuaEntries, platformCuaPackage, removeTestHome, webAppShipsCua } from './isolated-profile.mjs';
 
 const run = promisify(execFile);
 const packageName = 'dsh-tool-exposure';
@@ -186,6 +186,26 @@ export function apply(ctx) {
   }));
 }
 `);
+    const mcpFixture = join(fixture, 'mcp-server.cjs');
+    writeFileSync(mcpFixture, mcpFixtureSource('fixture', 'Fixture instructions.'));
+    const transport = {
+      transport: 'stdio',
+      command: process.execPath,
+      args: [mcpFixture],
+      cwd: fixture,
+      env: { ELECTRON_RUN_AS_NODE: '1' },
+      startupTimeoutMs: 20000,
+      reconnect: { enabled: false },
+    };
+    const directMcp = (id, serverName) => ({
+      id,
+      name: '@deepseek-ai/dsh-mcp-client',
+      config: { ...transport, serverName, failOnStartupError: true },
+    });
+    const reviewPlugins = options.packageSpec ? [] : [
+      directMcp('review-archive', 'fixture-archive'),
+      directMcp('review-notes', 'review-notes'),
+    ];
     writeFileSync(join(fixture, 'cordis.patch.yml'), `- insert:
     - id: fixture-provider
       name: dsh-fixture-provider
@@ -198,7 +218,7 @@ export function apply(ctx) {
         name: 评审助手
         description: 阅读资料、检查细节，并整理关键结论。
         order: 5
-        plugins: []
+        plugins: ${JSON.stringify(reviewPlugins)}
 `);
     writeFileSync(join(fixture, 'index.js'), `${desktopAuth ? `import * as desktop from ${JSON.stringify(desktopAuth)};` : ''}
 export const inject = ['tools'];
@@ -247,44 +267,22 @@ export function apply(ctx) {
     const manifestPath = join(profile, 'package.json');
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
     writeFileSync(manifestPath, JSON.stringify({ ...manifest, dependencies }));
-    const mcpFixture = join(fixture, 'mcp-server.cjs');
-    writeFileSync(mcpFixture, `const readline = require('node:readline');
-const inputSchema = { type: 'object', properties: {} };
-readline.createInterface({ input: process.stdin }).on('line', (line) => {
-  const { id, method, params } = JSON.parse(line);
-  if (id === undefined) return;
-  const results = {
-    initialize: { protocolVersion: params?.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1.0.0' } },
-    ping: {},
-    'tools/list': { tools: [{ name: 'lookup', inputSchema }, { name: 'status', inputSchema }] },
-  };
-  const reply = Object.hasOwn(results, method)
-    ? { result: results[method] }
-    : { error: { code: -32601, message: 'Method not found' } };
-  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, ...reply }) + '\\n');
-});
-`);
-    const transport = {
-      transport: 'stdio',
-      command: process.execPath,
-      args: [mcpFixture],
-      cwd: fixture,
-      env: { ELECTRON_RUN_AS_NODE: '1' },
-      startupTimeoutMs: 20000,
-      reconnect: { enabled: false },
-    };
-    const directMcp = (id, serverName) => ({
-      id,
-      name: '@deepseek-ai/dsh-mcp-client',
-      config: { ...transport, serverName, failOnStartupError: true },
-    });
     const directServers = [directMcp('fixture-mcp-direct', 'fixture__docs')];
     directServers.push(...cuaEntries);
     const patches = [{ insert: directServers }];
     if (cuaPkg && builtInCua) patches.push({ id: 'ui-cua', config: { enabled: true } });
     try {
       installed.resolve('@deepseek-ai/dsh-mcp-manager');
-      patches.push({ id: 'mcp-manager', config: { servers: { 'fixture-archive': transport } } });
+      try {
+        installed.resolve('@deepseek-ai/dsh-mcp-manager/server');
+        directServers.push({
+          id: 'mcp-server-fixture-archive', name: '@deepseek-ai/dsh-mcp-manager/server',
+          config: { ...transport, serverName: 'fixture-archive' },
+        });
+      } catch (error) {
+        if (!['MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED'].includes(error.code)) throw error;
+        patches.push({ id: 'mcp-manager', config: { servers: { 'fixture-archive': transport } } });
+      }
     } catch (error) {
       if (error.code !== 'MODULE_NOT_FOUND') throw error;
       directServers.push(directMcp('fixture-mcp-archive', 'fixture-archive'));
@@ -325,6 +323,17 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
       console.log('PASS profile: compact inventory reconstructs every role. JSON bytes', Buffer.byteLength(JSON.stringify(inventory)), '->', Buffer.byteLength(JSON.stringify(compact)));
     }
     const standard = inventory.roleTools.standard;
+    if (!options.packageSpec) {
+      const reviewer = inventory.roleTools['review-assistant'];
+      for (const server of ['fixture-archive', 'review-notes']) {
+        const matches = reviewer.filter(tool => tool.name.startsWith(`mcp__${server}__`));
+        assert.deepEqual(matches.map(tool => tool.source), [`@mcp/${server}`, `@mcp/${server}`]);
+      }
+      const preview = await (await fetch(origin + routePath + '/effective?role=review-assistant', { headers })).json();
+      assert.ok(preview.servers.some(s => s.name === 'review-notes' && s.visible));
+      assert.ok(!standard.some(tool => tool.provider?.mcpServer === 'review-notes'));
+      console.log('PASS profile: scoped MCP clients and same-name connector shadows use server groups');
+    }
     if (codexModules) {
       assert.equal(standard.find(tool => tool.name === 'subagent_codex')?.source, '@plugin/' + codexBundle);
       assert.ok(!standard.some(tool => tool.name !== 'subagent_codex' && tool.source === '@plugin/' + codexBundle));

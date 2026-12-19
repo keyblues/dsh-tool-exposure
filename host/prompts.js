@@ -1,4 +1,4 @@
-import { isObject, serverVisibleInView } from '../policy.js';
+import { isObject, MCP_SERVER_NAME, serverVisibleInView } from '../policy.js';
 import { TAG, optionalService } from './services.js';
 
 /** dsh-mcp-resources 注册的服务器名单 section 名。 */
@@ -6,7 +6,14 @@ const RESOURCE_SECTION = 'mcp-resource-servers';
 /** 名单 section 的正文标题；上游改名时作为文本兜底识别。 */
 const RESOURCE_SECTION_HEADING = '## MCP resource servers';
 /** dsh-mcp-client 按服务器注册的 instructions section：mcp:<server>。 */
-const MCP_SECTION = /^mcp:([A-Za-z0-9_-]{1,32})(?::tools)?$/;
+export const MCP_SECTION = /^mcp:([A-Za-z0-9_-]{1,32})(?::tools)?$/;
+
+// Some connectors (including Tencent Docs) publish a separate naming guide
+// under the literal server name. Never strip unrelated sections by name alone.
+function sectionServer(name, text) {
+  return MCP_SECTION.exec(name)?.[1] ?? (MCP_SERVER_NAME.test(name)
+    && typeof text === 'string' && text.includes(`mcp__${name}__*`) ? name : null);
+}
 /** 名单 section 中点名的三个共享资源工具（官方包注册，工具级可隐藏）。 */
 const RESOURCE_TOOLS = ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'];
 
@@ -26,29 +33,45 @@ function toolVisibleInView(view, name) {
   return view.mode !== 'allow';
 }
 
-function serverHasAdmittedTools(view, server, admittedTools) {
-  const candidates = view.serverTools?.get(server);
-  return !admittedTools || candidates === undefined || candidates.some((name) => admittedTools.has(name));
-}
-
 const promptOrigins = new WeakMap();
 
-function globalMcpPromptNames(context, systemPrompt) {
+// Pin the section and its tool registrations to the same layer. For example,
+// a resource-only preset section may replace a global server's instructions.
+function mcpPromptTools(context, systemPrompt, tools) {
   if (!context?.toolSet && !context?.toolStep) return undefined;
   try {
     const layers = systemPrompt?.layers;
-    const globalSections = layers?.global?.sections;
-    if (typeof layers?.chainLayers !== 'function' || typeof globalSections?.keys !== 'function') return undefined;
-    const scopedLayers = layers.chainLayers(context.scope);
-    if (!Array.isArray(scopedLayers) || scopedLayers.some((layer) => typeof layer.sections?.get !== 'function')) return undefined;
-    const names = new Set();
-    for (const name of globalSections.keys()) {
-      if (typeof name !== 'string' || !MCP_SECTION.test(name)) continue;
-      if (scopedLayers.every((layer) => layer.sections.get(name) === undefined)) names.add(name);
+    if (!layers?.global?.sections || typeof layers.chainLayers !== 'function') return undefined;
+    const keys = tools?.scopeChainOf?.(context.scope) ?? [];
+    const scopes = new Map();
+    if (typeof layers.peek === 'function') {
+      for (const key of keys) scopes.set(layers.peek(key), key);
     }
-    return names;
+    const origins = new Map();
+    for (const layer of [layers.global, ...layers.chainLayers(context.scope)]) {
+      const global = layer === layers.global;
+      const scope = scopes.get(layer);
+      const byServer = new Map();
+      if (global || scope !== undefined) {
+        for (const [name, record] of tools?.exposureRecords?.get(scope) ?? []) {
+          const server = record.provider?.mcpServer;
+          if (!server) continue;
+          if (!byServer.has(server)) byServer.set(server, []);
+          byServer.get(server).push(name);
+        }
+      }
+      for (const name of layer.sections.keys()) {
+        const server = MCP_SECTION.exec(name)?.[1];
+        if (!server) continue;
+        const names = byServer.get(server);
+        if (names) origins.set(name, names);
+        else if (global && !tools?.exposureRecords) origins.set(name, null);
+        else origins.delete(name);
+      }
+    }
+    return origins;
   } catch {
-    // Hosts without this source information can still apply the saved policy.
+    // Hosts without layer metadata can still apply explicit server rules.
     return undefined;
   }
 }
@@ -81,9 +104,13 @@ function rebuildResourceSection(text, view, admittedTools) {
   return resourceSectionText(visibleTools, filtered);
 }
 
-function admittedToolNames(context) {
+const stepNames = new WeakMap();
+
+export function admittedToolNames(context) {
   const step = context?.toolStep;
   if (!step) return context?.toolSet?.view?.(context?.scope) ?? null;
+  const cached = stepNames.get(step);
+  if (cached) return cached;
   const names = new Set(step.declarations.map((tool) => tool.name));
   // PTC declares run_code at the root. Its callable tools are step bindings.
   if (names.has('run_code')) {
@@ -92,6 +119,7 @@ function admittedToolNames(context) {
     const bindings = root?.bindings?.(step.agent, step) ?? tools.registrations.getAll(step.agent);
     for (const tool of bindings) names.add(tool.name);
   }
+  stepNames.set(step, names);
   return names;
 }
 
@@ -99,13 +127,23 @@ function admittedToolNames(context) {
  * 裁剪一次组装结果中的 MCP section。只读不改输入对象；没有变化时原样返回。
  * 读取当轮绑定失败时仍按会话策略过滤。
  */
-function filterMcpPresentation(assembly, view, context, globalPromptNames) {
+function filterMcpPresentation(assembly, view, context, origins, incremental = false) {
   if (view === null || typeof view !== 'object' || !isObject(assembly) || !Array.isArray(assembly.sections)) {
     return assembly;
   }
   let changed = false;
   let admittedTools;
   const sections = [];
+  // DSH 0.3 appends prompt deltas. Omission leaves a previous contribution
+  // active. The host emits a retirement only for an already committed name.
+  function hide(section) {
+    changed = true;
+    if (!incremental) return;
+    sections.push({
+      name: section.name, order: section.order, retire: true, interpolate: false,
+      text: `The earlier instructions from ${section.name} no longer apply.`,
+    });
+  }
   for (const section of assembly.sections) {
     if (!isObject(section)) {
       sections.push(section);
@@ -113,12 +151,12 @@ function filterMcpPresentation(assembly, view, context, globalPromptNames) {
     }
     const name = typeof section.name === 'string' ? section.name : '';
     if (name === 'computer-use:dsh-cua' && view.hideCuaPrompt) {
-      changed = true;
+      hide(section);
       continue;
     }
     const isResource = name === RESOURCE_SECTION
       || (typeof section.text === 'string' && section.text.startsWith(RESOURCE_SECTION_HEADING));
-    const server = isResource ? null : MCP_SECTION.exec(name);
+    const server = isResource ? null : sectionServer(name, section.text);
     if (admittedTools === undefined && (isResource || server !== null)) {
       // The step's tool set includes other DSH restrictions and conditional activation, including in PTC mode.
       try {
@@ -135,13 +173,17 @@ function filterMcpPresentation(assembly, view, context, globalPromptNames) {
         sections.push(section);
         continue;
       }
-      changed = true;
-      if (text !== null) sections.push({ ...section, text });
+      if (text === null) hide(section);
+      else {
+        changed = true;
+        sections.push({ ...section, text });
+      }
       continue;
     }
-    if (server !== null && (!serverVisibleInView(view, server[1])
-      || (globalPromptNames?.has(name) && !serverHasAdmittedTools(view, server[1], admittedTools)))) {
-      changed = true;
+    const candidates = origins?.get(name) === null ? view.serverTools?.get(server) : origins?.get(name);
+    if (server !== null && (!serverVisibleInView(view, server)
+      || (admittedTools && candidates && !candidates.some(tool => admittedTools.has(tool))))) {
+      hide(section);
       continue;
     }
     sections.push(section);
@@ -154,7 +196,7 @@ function trackPromptOrigins(ctx) {
   // presentation waterfall. A later prepended listener may rebind a preset.
   const systemPrompt = optionalService(ctx, 'systemPrompt');
   systemPrompt?.tools?.((context) => {
-    const names = globalMcpPromptNames(context, systemPrompt);
+    const names = mcpPromptTools(context, systemPrompt, optionalService(ctx, 'tools'));
     if (names) promptOrigins.set(context, names);
     return { schemas: [] };
   });
@@ -216,9 +258,11 @@ function promptListener(ctx, getView) {
   return async (assembly, context, next) => {
     // Capture both origin and policy before downstream listeners can rebind the agent.
     const view = getView();
-    const origins = promptOrigins.get(context) ?? globalMcpPromptNames(context, optionalService(ctx, 'systemPrompt'));
+    const systemPrompt = optionalService(ctx, 'systemPrompt');
+    const origins = promptOrigins.get(context) ?? mcpPromptTools(context, systemPrompt, optionalService(ctx, 'tools'));
+    const incremental = !!context?.session && typeof systemPrompt?.systemUpdates === 'function';
     const result = await next();
-    return view ? filterMcpPresentation(result, view, context, origins) : result;
+    return view ? filterMcpPresentation(result, view, context, origins, incremental) : result;
   };
 }
 

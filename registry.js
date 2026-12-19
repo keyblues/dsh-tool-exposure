@@ -3,18 +3,26 @@ import { createScope, scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope';
 import { providerFromContext, extensionRows, bundleProvider } from './providers.js';
 import { agentCuaTool, withCua } from './host/cua.js';
 import { optionalService } from './host/services.js';
+import { admittedToolNames, MCP_SECTION } from './host/prompts.js';
 import { APPLIED, readAgentState } from './host/agents.js';
 
 const PROBE_NAME = '__dsh_tool_exposure_probe__';
 
-function hasCompletePrompt(systemPrompt, scope) {
+function inspectPrompt(systemPrompt, scope) {
+  const fallback = { completePrompt: false, scopedServers: [] };
   try {
     const layers = systemPrompt?.layers;
-    if (!layers?.global?.sections || typeof layers.chainLayers !== 'function') return false;
+    if (!layers?.global?.sections || typeof layers.chainLayers !== 'function') return fallback;
     const sectionByName = new Map();
+    const scopedServers = new Set();
     for (const layer of [layers.global, ...layers.chainLayers(scope)]) {
       if (!layer?.sections || typeof layer.sections.entries !== 'function') continue;
       for (const [name, entries] of layer.sections.entries()) {
+        // An instructions-only preset client has no tool registration.
+        if (layer !== layers.global && typeof name === 'string') {
+          const match = MCP_SECTION.exec(name);
+          if (match) scopedServers.add(match[1]);
+        }
         if (Array.isArray(entries)) {
           for (const entry of entries) sectionByName.set(name, entry?.definition ?? entry);
         } else if (entries) {
@@ -22,12 +30,10 @@ function hasCompletePrompt(systemPrompt, scope) {
         }
       }
     }
-    for (const section of sectionByName.values()) {
-      if (section?.complete === true) return true;
-    }
-    return false;
+    const completePrompt = [...sectionByName.values()].some(section => section?.complete === true);
+    return { completePrompt, scopedServers: [...scopedServers].sort() };
   } catch {
-    return false;
+    return fallback;
   }
 }
 
@@ -39,19 +45,29 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
   rootProbe = null;
 
   // DSH 0.3 exempts a scope's own registrations from restrict(). Apply the
-  // local CUA decision before both native and PTC roots read registrations.
+  // local CUA and on-demand MCP decisions before native and PTC roots read registrations.
   visible(scope) {
     if (this.rootProbe && this.rootProbe.scope === scope) return this.rootProbe.candidates;
     const candidates = super.visible(scope);
-    const hidden = readAgentState(scope, APPLIED)?.hiddenCua;
-    if (hidden) candidates.delete(hidden);
+    const hidden = readAgentState(scope, APPLIED)?.hiddenLocal;
+    if (hidden) for (const name of hidden) candidates.delete(name);
     return candidates;
   }
 
   registered(name, scope) {
     if (this.rootProbe && this.rootProbe.scope === scope) return this.rootProbe.candidates.get(name);
-    if (readAgentState(scope, APPLIED)?.hiddenCua === name) return undefined;
+    if (readAgentState(scope, APPLIED)?.hiddenLocal?.has(name)) return undefined;
     return super.registered(name, scope);
+  }
+
+  // DSH renders shared tool guidance from registrations before applying the
+  // selected root. Pass it only this step's declarations and PTC bindings.
+  guidanceText(tools, guidance, context) {
+    if (context.toolStep?.agent === context.scope && readAgentState(context.scope, APPLIED)) {
+      const names = admittedToolNames(context);
+      tools = tools.filter(tool => names.has(tool.name));
+    }
+    return super.guidanceText(tools, guidance, context);
   }
 
   setRoot(registry) {
@@ -126,10 +142,25 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
     return { records: kept, extra, rootRestricted };
   }
 
-  getAll(scope) {
-    if (scope?.ctx && scopeOf(scope.ctx) === scope) {
+  resolving = new WeakSet();
+
+  beforeResolution(scope) {
+    if (!scope?.ctx || scopeOf(scope.ctx) !== scope || this.resolving.has(scope)) return;
+    this.resolving.add(scope);
+    try {
       this.ctx.emit('dsh-tool-exposure/before-tool-resolution', scope);
+    } finally {
+      this.resolving.delete(scope);
     }
+  }
+
+  get(name, scope) {
+    this.beforeResolution(scope);
+    return super.get(name, scope);
+  }
+
+  getAll(scope) {
+    this.beforeResolution(scope);
     return super.getAll(scope);
   }
 
@@ -204,6 +235,9 @@ class ToolExposureRegistry extends StepTools {
     const records = new Map();
     for (const layer of [undefined, ...scopeChainOf(scope).slice(1).reverse()]) {
       for (const { source, provider } of this.exposureIncludes.get(layer) || []) {
+        // A temporary preset mount has no model or credentials. Use the
+        // provider's complete catalog for previews, and the captured subset
+        // for real agents whose provider has evaluated availability.
         for (const definition of captured?.get(source) ?? source.getAll()) records.set(definition.name, { definition, provider });
       }
       for (const [name, record] of this.exposureRecords.get(layer) || []) records.set(name, record);
@@ -228,14 +262,23 @@ class ToolExposureRegistry extends StepTools {
     return this.projectRecords(records);
   }
 
-  /** Read the exact preset revision inherited by a live agent. */
+  /** Apply the live mask to the full inherited registry. A root can change
+   * its selection without registration events. It still has the last word
+   * on each step, and inspectPreset continues to preview its current subset. */
   agentToolCatalog(agent, captured) {
     const scope = scopeOf(agent.ctx);
     const records = this.collectRecords(scope, captured);
     const cua = scope === agent ? agentCuaTool(agent.ctx, this, scope) : null;
     if (typeof this.filterByRoot === 'function') {
-      const { records: filtered, extra } = this.filterByRoot(scope, records, cua ? [cua.name] : []);
-      return withCua(this.projectRecords(filtered), cua && extra.has(cua.name) ? cua : null);
+      const local = scope === agent ? this.exposureRecords.get(scope) : undefined;
+      for (const [name, record] of local ?? []) {
+        if (record.provider?.mcpServer) records.set(name, record);
+      }
+      const catalog = this.projectRecords(records);
+      if (local) for (const tool of catalog) {
+        if (local.get(tool.name)?.provider?.mcpServer) tool.agentLocal = true;
+      }
+      return withCua(catalog, cua);
     }
     return withCua(this.projectRecords(records), cua);
   }
@@ -265,12 +308,11 @@ class ToolExposureRegistry extends StepTools {
         const { records: kept, extra, rootRestricted } = typeof this.filterByRoot === 'function'
           ? this.filterByRoot(key, records, extraNames)
           : { records, extra: new Set(extraNames), rootRestricted: false };
-        const completePrompt = hasCompletePrompt(optionalService(this.ctx, 'systemPrompt'), key);
         return {
           catalog: this.projectRecords(kept),
           admittedExtra: extra,
           rootRestricted,
-          completePrompt,
+          ...inspectPrompt(optionalService(this.ctx, 'systemPrompt'), key),
         };
       } finally {
         await scope.dispose();

@@ -115,7 +115,7 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 官方基础工具合并，扩展按插件归组，全局 MCP 按服务器归组。其他工具优先匹配自定义组。
+     * 官方基础工具合并，扩展按插件归组，全局和预设内的 MCP 按服务器归组。其他工具优先匹配自定义组。
      * 关闭 discovery 时只使用自定义 sources 的第一个匹配组。
      *
      * @param {string[]} servers 已配置但可能没有工具的 MCP 服务器名；
@@ -327,7 +327,7 @@ window.__ModuleLoader__.load({
         unknownProvider: 'Unknown provider',
         providerLabel: 'Provided by {plugin}',
         mcpServer: 'MCP server',
-        promptShown: 'Prompt enabled',
+        promptShown: 'Prompt allowed',
         promptHidden: 'Prompt hidden',
         mcpPromptOnly: 'no tools · this switch also controls the server’s prompt text',
         automaticGroup: 'Detected from registrations',
@@ -345,7 +345,7 @@ window.__ModuleLoader__.load({
         ungroupedEmpty: 'No ungrouped tool.',
         globalTitle: 'Global',
         discoveryTitle: 'Group by providing plugin',
-        discoveryHint: 'Keep DSH core tools together. Group extensions by plugin and global MCP tools by server.',
+        discoveryHint: 'Keep DSH core tools together. Group extensions by plugin and MCP tools by server, including preset clients.',
         unlistedLabel: 'Roles without their own entry',
         unlistedOpen: 'Unrestricted',
         unlistedClosed: 'No managed tools',
@@ -479,7 +479,7 @@ window.__ModuleLoader__.load({
         unknownProvider: '来源未知',
         providerLabel: '提供插件：{plugin}',
         mcpServer: 'MCP 服务器',
-        promptShown: '提示词已开启',
+        promptShown: '允许显示提示词',
         promptHidden: '提示词已隐藏',
         mcpPromptOnly: '无工具 · 开关同时控制该服务器的提示词',
         automaticGroup: '根据注册来源自动识别',
@@ -497,7 +497,7 @@ window.__ModuleLoader__.load({
         ungroupedEmpty: '没有未归组的工具。',
         globalTitle: '全局',
         discoveryTitle: '按提供插件自动分组',
-        discoveryHint: '合并 DSH 基础工具，按插件区分扩展，全局 MCP 工具按服务器分组。',
+        discoveryHint: '合并 DSH 基础工具，按插件区分扩展，全局和预设内的 MCP 工具按服务器分组。',
         unlistedLabel: '没有单独配置的角色',
         unlistedOpen: '不限制',
         unlistedClosed: '看不到受管工具',
@@ -1212,7 +1212,8 @@ window.__ModuleLoader__.load({
         updateDraft((current) => {
           const entry = ensureRoleEntry(current, roleId);
           const providers = catalogs.roles.get(roleId).index.providers;
-          const all = tools.every(name => isToolVisible(entry.mode, groupId, entry, name, providers.get(name)));
+          const promptAllowed = !groupId.startsWith('@mcp/') || baselineToolVisible(entry.mode, entry.groups[groupId]);
+          const all = promptAllowed && tools.every(name => isToolVisible(entry.mode, groupId, entry, name, providers.get(name)));
           const desired = all ? 'off' : 'on';
           const baseline = inheritedGroupValue(groupId, entry.groups) ?? (entry.mode === 'allow' ? 'off' : 'on');
           const groups = { ...entry.groups };
@@ -1410,7 +1411,8 @@ window.__ModuleLoader__.load({
         const roles = new Map();
         for (const role of inventory.roles ?? []) {
           if (typeof role?.id !== 'string' || !role.id) continue;
-          const roleServers = draft.discovery && role.completePrompt ? [] : servers;
+          const roleServers = draft.discovery && role.completePrompt ? []
+            : draft.discovery && role.scopedServers?.length ? [...servers, ...role.scopedServers] : servers;
           const rows = draft.discovery && Object.hasOwn(inventory.roleTools ?? {}, role.id) ? inventory.roleTools[role.id] : null;
           roles.set(role.id, rows ? make(rows, roleServers) : (roleServers === servers ? global : make(inventory.globalTools ?? inventory.tools, roleServers)));
         }
@@ -1806,9 +1808,10 @@ window.__ModuleLoader__.load({
         const stats = activeView !== null ? activeView.groupState[group.id] : { visible: 0, total: 0 };
         // 零工具服务器组的状态来自组覆盖与 mode 基线（提示词可见性），
         // 有工具的组仍按组内工具可见数计算。
+        const promptHidden = group.kind === 'mcp' && activeView && !serverVisibleInView(activeView, group.id.slice(5));
         const state = group.serverOnly
           ? (group.serverState ?? 'none')
-          : stats === undefined || stats.total === 0 ? 'none' : stats.visible === 0 ? 'none' : stats.visible === stats.total ? 'all' : 'partial';
+          : !stats?.visible ? 'none' : stats.visible === stats.total && !promptHidden ? 'all' : 'partial';
         const stateLabel =
           group.serverOnly && group.serverState !== null
             ? (group.serverState === 'all' ? t('toolVisible') : t('toolHidden'))
