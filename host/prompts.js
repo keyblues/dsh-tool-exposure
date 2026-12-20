@@ -204,7 +204,7 @@ function filterMcpPresentation(assembly, view, context, origins, incremental = f
         admittedTools = admittedToolNames(context);
       } catch (error) {
         // Keep applying explicit server rules even if this host cannot expose step bindings.
-        console.warn(TAG, 'Cannot read admitted tools', error.message);
+        console.warn(TAG, 'Cannot read admitted tools', error instanceof Error ? error.message : String(error));
         admittedTools = null;
       }
     }

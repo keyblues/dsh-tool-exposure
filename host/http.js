@@ -30,12 +30,19 @@ function readJsonBody(req) {
     };
     req.on('data', (chunk) => {
       if (settled) return;
-      size += chunk.length;
+      const bytes = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk?.length ?? 0;
+      size += bytes;
       if (size > MAX_BODY_BYTES) {
         fail(httpError(413, '请求体过大'));
+        // Keep draining an oversized request so the underlying connection can
+        // be reused. The promise is already rejected, so later chunks are
+        // ignored without accumulating them in memory.
+        try { req.resume?.(); } catch { /* The request may already be closed. */ }
         return;
       }
-      chunks.push(chunk);
+      // Native IncomingMessage emits Buffers, but a host middleware may call
+      // setEncoding() first. Normalize both forms before Buffer.concat().
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
     });
     req.on('end', () => {
       if (settled) return;
@@ -58,22 +65,38 @@ function readJsonBody(req) {
 // Owner API credentials are read-only. Desktop 0.3 uses a private Peer
 // without a DeviceHub binding. Ask DSH to verify just its credential, so an
 // unrelated API cookie cannot authenticate a fabricated Desktop cookie.
-function isInteractivePeer(ctx, connection, req, peer, admittedPeer) {
+async function isInteractivePeer(ctx, connection, req, peer) {
   if (!peer?.id || peer.signal?.aborted) return false;
   if (peer.id === connection.browserPeer?.id) return true;
-  if (!admittedPeer) return false;
-  if (optionalService(ctx, 'deviceHub')?.lookup?.(peer)) return true;
+  // Both DSH 0.2 and 0.3 can call this handler. In 0.2 the handler performs
+  // admission itself, so the absence of the third argument is not evidence
+  // that Desktop authentication is unavailable. The peer has already passed
+  // the required owner check above, and the verifier below still binds the
+  // Desktop credential to that exact peer.
+  try {
+    if (await optionalService(ctx, 'deviceHub')?.lookup?.(peer)) return true;
+  } catch {
+    // Continue with the explicit Desktop credential verifier. A transient
+    // DeviceHub failure must never grant write access by itself.
+  }
   const { cookie } = req.headers;
   if (typeof cookie !== 'string') return false;
   const desktop = cookie.split(';').map((part) => part.trim())
     .filter((part) => /^dsh-desktop-session\s*=/.test(part));
   if (desktop.length !== 1) return false;
   // The required route has already applied the WebServer source policy.
-  const verified = optionalService(ctx, 'connection.authentication')?.authenticate?.({
-    headers: { cookie: desktop[0] },
-    socket: req.socket,
-  });
-  return verified?.peer?.id === peer.id && verified.peer.principal?.kind === 'owner';
+  try {
+    const authentication = optionalService(ctx, 'connection.authentication') ?? connection.authentication;
+    const verified = await authentication?.authenticate?.({
+      headers: { cookie: desktop[0] },
+      socket: req.socket,
+    });
+    return verified?.peer?.id === peer.id && verified?.peer?.principal?.kind === 'owner';
+  } catch {
+    // A missing or failing Desktop credential verifier must make the request
+    // read-only. It must never turn an authentication failure into a write.
+    return false;
+  }
 }
 
 function createRouteHandler(ctx, config) {
@@ -93,7 +116,7 @@ function createRouteHandler(ctx, config) {
       }
       // DSH 0.3 authenticates required routes before dispatch. Earlier hosts
       // delegate that check to the handler.
-      const admission = admittedPeer === undefined ? connection.admit(req) : { peer: admittedPeer };
+      const admission = admittedPeer === undefined ? await connection.admit(req) : { peer: admittedPeer };
       if ('rejection' in admission) {
         const status = admission.rejection;
         sendJson(res, status, { ok: false, error: status === 401 ? 'unauthorized' : 'forbidden' });
@@ -104,7 +127,7 @@ function createRouteHandler(ctx, config) {
         sendJson(res, 403, { ok: false, error: 'forbidden' });
         return;
       }
-      const interactive = isInteractivePeer(ctx, connection, req, peer, admittedPeer);
+      const interactive = await isInteractivePeer(ctx, connection, req, peer);
       if (req.method === 'POST' && !interactive) {
         sendJson(res, 403, { ok: false, code: 'interactive_required', error: 'Open Tool Exposure in DSH Desktop or a signed-in DSH browser to make changes.' });
         return;

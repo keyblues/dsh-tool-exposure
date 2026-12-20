@@ -303,7 +303,7 @@ function releaseAgent(agent) {
     try {
       readAgentState(agent, slot)?.dispose?.();
     } catch (error) {
-      console.warn(TAG, 'Unable to release agent effect', error.message);
+      console.warn(TAG, 'Unable to release agent effect', error instanceof Error ? error.message : String(error));
     }
     setAgentState(agent, slot, undefined);
   }

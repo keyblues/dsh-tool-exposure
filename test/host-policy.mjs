@@ -1122,6 +1122,31 @@ const tooBig = await callRoute(
   routeHandler,
   fakeRequest('POST', '/plugins/dsh-tool-exposure/save', { ...guard, origin: 'http://127.0.0.1:1130' }, 'x'.repeat(300 * 1024)),
 );
+let drainedOversizedRequest = false;
+const utf8TooBig = await callRoute(routeHandler, {
+  method: 'POST',
+  url: '/plugins/dsh-tool-exposure/save',
+  headers: { ...guard, origin: 'http://127.0.0.1:1130' },
+  on(event, cb) {
+    if (event === 'data') cb('你'.repeat(100_000));
+    if (event === 'end') cb();
+  },
+  resume() { drainedOversizedRequest = true; },
+});
+const encodedBody = JSON.stringify({
+  unlisted: 'open',
+  sources: { fofa: { match: ['fofa_*'] } },
+  roles: { expert: { mode: 'allow', groups: {}, tools: {} } },
+});
+const encodedRequest = await callRoute(routeHandler, {
+  method: 'POST',
+  url: '/plugins/dsh-tool-exposure/save',
+  headers: { ...guard, origin: 'http://127.0.0.1:1130' },
+  on(event, cb) {
+    if (event === 'data') cb(encodedBody);
+    if (event === 'end') cb();
+  },
+});
 const missingEditorHandler = T.createRouteHandler(routeCtx(null, []), ROUTE_CONFIG);
 const missingEditor = await callRoute(
   missingEditorHandler,
@@ -1188,12 +1213,45 @@ check('route: agent diagnostics use inherited tools and their real providers', (
 check('route: request errors and editor failures map to HTTP status', () => {
   eq(badJson.status, 400, 'bad JSON 400');
   eq(tooBig.status, 413, 'oversized body 413');
+  eq(utf8TooBig.status, 413, 'oversized UTF-8 body 413');
+  ok(drainedOversizedRequest, 'oversized request is drained');
+  eq(encodedRequest.status, 200, 'encoded request body 200');
   eq(missingEditor.status, 200, 'missing editor returns 200 envelope');
   eq(missingEditor.payload.ok, false, 'missing editor ok false');
   ok(missingEditor.payload.error.includes('configEditor'), 'missing editor message');
   eq(missingEntry.status, 200, 'missing entry returns 200 envelope');
   eq(missingEntry.payload.ok, false, 'missing entry ok false');
   eq(editFail.status, 500, 'editor throw 500');
+});
+
+const desktopPeer = { id: 'desktop', principal: { kind: 'owner' } };
+const asyncConnection = {
+  browserPeer: { id: 'browser', principal: { kind: 'owner' } },
+  async admit() { return { peer: desktopPeer }; },
+  authentication: {
+    async authenticate({ headers }) {
+      return headers.cookie === 'dsh-desktop-session=fixture' ? { peer: desktopPeer } : null;
+    },
+  },
+};
+const asyncRouteBase = routeCtx(routeEditor, []);
+const asyncRoute = T.createRouteHandler({
+  ...asyncRouteBase,
+  get(name) {
+    if (name === 'connection') return asyncConnection;
+    return asyncRouteBase.get(name);
+  },
+}, ROUTE_CONFIG);
+const asyncDesktopReset = await callRoute(
+  asyncRoute,
+  fakeRequest('POST', `${T.ROUTE_PREFIX}/reset`, {
+    ...guard,
+    cookie: 'dsh-desktop-session=fixture',
+  }),
+);
+check('route: awaits async DSH admission and Desktop credential verification', () => {
+  eq(asyncDesktopReset.status, 200, 'async desktop reset status');
+  eq(asyncDesktopReset.payload.ok, true, 'async desktop reset accepted');
 });
 
 check('route: /reset lifts and /debug/apply clears legacy', () => {
@@ -1383,6 +1441,13 @@ check('filterMcpPresentation: 按服务器裁剪 section，其余不动，输入
   ok(filtered.sections[1].text.endsWith('["yakit"].'), 'ida removed from the listing, yakit kept');
   eq(filtered.sections[1].interpolate, false, 'interpolate flag preserved');
   eq(assembly.sections.length, 4, 'input assembly untouched');
+});
+
+check('filterMcpPresentation: non-Error admission failures stay fail-closed', () => {
+  const context = { toolStep: { get declarations() { throw null; } } };
+  const assembly = { sections: [{ name: 'mcp:ida', text: '### MCP server: ida' }] };
+  const view = makeView({ servers: [['ida', false]] });
+  eq(T.filterMcpPresentation(assembly, view, context, new Map()).sections, [], 'hidden server remains hidden');
 });
 
 check('MCP: on-demand catalog exceptions match normalized names and preserve unrelated entries', () => {

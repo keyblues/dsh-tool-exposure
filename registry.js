@@ -392,7 +392,10 @@ export default {
           registry.presetCatalogs.clear();
           owner.emit('tools/change');
         } catch (error) {
-          console.warn('[dsh-tool-exposure] Unable to refresh official extensions', error.message);
+          console.warn(
+            '[dsh-tool-exposure] Unable to refresh official extensions',
+            error instanceof Error ? error.message : String(error),
+          );
         }
       };
       owner.effect(() => () => { generation++; });
