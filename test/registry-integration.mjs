@@ -733,12 +733,100 @@ try {
         const scopedPrompt = presetScope.ctx.get('systemPrompt');
         const disposePresetNote = serverSection('ida', presetNote, scopedPrompt);
         const disposeNotes = serverSection('review-notes', 'Instructions only.', scopedPrompt);
+        // No server-specific tool or mcp:<server> section accompanies this provider.
+        const removeOnly = registerResource(presetScope.ctx, 'only-resources', 'Only resources');
+        const previousPresets = activePresetImpl;
+        const resourceAgent = {};
+        const resourceScope = createScope(promptOwner, resourceAgent, { parent: presetScopeKey });
+        resourceAgent.ctx = resourceScope.ctx;
+        try {
+          activePresetImpl = {
+            composedPreset: () => 'reviewer',
+            list: () => [{ id: 'reviewer' }, { id: 'other' }],
+            mount(ctx, id) {
+              if (id === 'reviewer') bindScopeParent(scopeOf(ctx), presetScopeKey);
+            },
+          };
+          const open = Host.normalizeConfig({});
+          for (const compact of [false, true]) {
+            const inventory = await Host.buildInventory(promptRoot, open, { compact });
+            const reviewer = inventory.roles.find(role => role.id === 'reviewer');
+            const other = inventory.roles.find(role => role.id === 'other');
+            assert.deepEqual(reviewer.scopedServers, ['ida', 'only-resources', 'review-notes']);
+            assert.ok(!other.scopedServers?.includes('only-resources'));
+            assert.ok(!inventory.mcpServers.some(server => server.name === 'only-resources'));
+          }
+          const effective = async (config, role) => {
+            const result = await Host.buildEffective(promptRoot, config, role);
+            return result.servers.find(server => server.name === 'only-resources');
+          };
+          assert.equal((await effective(open, 'reviewer')).visible, true);
+          assert.equal(await effective(open, 'other'), undefined);
+          assert.ok(renderPrompt(await assembleStep(resourceAgent)).includes('only-resources'));
+          const hidden = Host.normalizeConfig({ roles: { reviewer: {
+            mode: 'open', groups: { '@mcp/only-resources': 'off' },
+          } } });
+          Host.applyAgentPolicy(promptRoot, resourceAgent, hidden, { force: true });
+          assert.equal((await effective(hidden, 'reviewer')).visible, false);
+          assert.ok(!renderPrompt(await assembleStep(resourceAgent)).includes('only-resources'));
+          const result = await listResources(resourceAgent, 'only-resources');
+          assert.equal(result.resources[0].name, 'Only resources', 'hiding a listing does not revoke resource access');
+          console.log('PASS registry: resource-only preset visibility and role isolation');
+        } finally {
+          activePresetImpl = previousPresets;
+          await resourceScope.dispose();
+          await removeOnly();
+        }
         const inspected = await promptTools.inspectPreset({
           async mount(ctx) { bindScopeParent(scopeOf(ctx), presetScopeKey); },
         }, 'reviewer');
         assert.deepEqual(inspected.scopedServers, ['ida', 'review-notes']);
         await disposeNotes();
         registerResource(presetScope.ctx, 'ida', 'Preset notes');
+        // Use a separate agent so switching this server cannot replace the next test's policy snapshot.
+        const libraryAgent = {};
+        const libraryScope = createScope(promptOwner, libraryAgent, { parent: presetScopeKey });
+        libraryAgent.ctx = libraryScope.ctx;
+        const serverName = 'review__library';
+        const loader = 'mcp__review__library__load_tools';
+        const loaded = 'mcp__review__library__lookup';
+        const clientModule = '@deepseek-ai/dsh-mcp-client';
+        const registration = register(presetScope.ctx, clientModule, loader, { serverName });
+        const instructions = serverSection(serverName, 'Library instructions.', scopedPrompt);
+        const catalog = scopedPrompt.section({
+          name: 'mcp:review__library:tools', order: promptOrder, text: 'Library tool catalog.',
+        });
+        const resource = registerResource(presetScope.ctx, serverName, 'Library resources');
+        try {
+          if (pipeline) register(libraryScope.ctx, clientModule, loaded, { serverName });
+          const setLibrary = (mode, value) => Host.applyAgentPolicy(promptRoot, libraryAgent,
+            Host.normalizeConfig({ roles: { reviewer: { mode, groups: { '@mcp/review__library': value } } } }),
+            { force: true });
+          setLibrary('allow', 'on');
+          const allowed = await assembleStep(libraryAgent);
+          assert.ok(allowed.tools.some(tool => tool.name === loader));
+          assert.ok(renderPrompt(allowed).includes('Library instructions.'));
+          assert.ok(renderPrompt(allowed).includes('Library tool catalog.'));
+          assert.ok(!renderPrompt(allowed).includes(presetNote));
+          if (pipeline) assert.ok(promptTools.get(loaded, libraryAgent));
+          setLibrary('open', 'off');
+          const hidden = await assembleStep(libraryAgent);
+          assert.ok(!hidden.tools.some(tool => [loader, loaded].includes(tool.name)));
+          assert.doesNotMatch(renderPrompt(hidden), /review__library|Library instructions|Library tool catalog/);
+          assert.ok(renderPrompt(hidden).includes(presetNote));
+          if (pipeline) {
+            assert.equal(promptTools.get(loaded, libraryAgent), undefined);
+            setLibrary('allow', 'on');
+            assert.ok(promptTools.get(loaded, libraryAgent));
+          }
+          console.log('PASS registry: a preset MCP switch covers the loader, agent tools, instructions and catalog');
+        } finally {
+          await libraryScope.dispose();
+          await registration.dispose();
+          await catalog();
+          await instructions();
+          await resource();
+        }
         let updateDuringAssembly = false;
         const updatedNote = 'Scoped documentation registered during the previous assembly.';
         scopedAgent.ctx.on('system-prompt/assemble', (assembly, _context, next) => {

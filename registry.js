@@ -2,6 +2,7 @@ import { ToolsService } from '@deepseek-ai/dsh-tools';
 import { createScope, scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope';
 import { providerFromContext, extensionRows, bundleProvider } from './providers.js';
 import { agentCuaTool, withCua } from './host/cua.js';
+import { MCP_SERVER_NAME } from './policy.js';
 import { optionalService } from './host/services.js';
 import { admittedToolNames, deferredMcpTools, MCP_SECTION } from './host/prompts.js';
 import { APPLIED, readAgentState } from './host/agents.js';
@@ -35,6 +36,22 @@ function inspectPrompt(systemPrompt, scope) {
   } catch {
     return fallback;
   }
+}
+
+// A preset may register a resource provider directly, with neither dedicated
+// tools nor an mcp:<server> section. Read its names before the scope unmounts.
+function inspectPresetPrompt(ctx, scope) {
+  const info = inspectPrompt(optionalService(ctx, 'systemPrompt'), scope);
+  if (info.completePrompt) return info;
+  const layers = optionalService(ctx, 'mcpResources')?.layers;
+  if (typeof layers?.chainLayers !== 'function') return info;
+  const names = new Set(info.scopedServers);
+  for (const layer of layers.chainLayers(scope) ?? []) {
+    for (const name of layer?.servers?.keys?.() ?? []) {
+      if (typeof name === 'string' && MCP_SERVER_NAME.test(name)) names.add(name);
+    }
+  }
+  return { ...info, scopedServers: [...names].sort() };
 }
 
 // Rebinding a role need not emit tools/change. Refresh even for a direct
@@ -345,7 +362,7 @@ class ToolExposureRegistry extends StepTools {
           catalog: this.projectRecords(kept, true),
           admittedExtra: extra,
           rootRestricted,
-          ...inspectPrompt(optionalService(this.ctx, 'systemPrompt'), key),
+          ...inspectPresetPrompt(this.ctx, key),
         };
       } finally {
         await scope.dispose();

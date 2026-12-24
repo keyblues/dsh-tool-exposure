@@ -206,6 +206,7 @@ export function apply(ctx) {
     const reviewPlugins = options.packageSpec ? [] : [
       directMcp('review-archive', 'fixture-archive'),
       directMcp('review-notes', 'review-notes'),
+      directMcp('review-library', 'review__library'),
       ...(supportsOnDemand ? [{
         ...directMcp('review-lazy', 'review-lazy'),
         config: { ...transport, serverName: 'review-lazy', failOnStartupError: true, toolLoading: 'on-demand' },
@@ -338,6 +339,12 @@ export function apply(ctx) {
     const standard = inventory.roleTools.standard;
     if (!options.packageSpec) {
       const reviewer = inventory.roleTools['review-assistant'];
+      const library = reviewer.filter(tool => tool.source === '@mcp/review__library');
+      assert.deepEqual(library.map(tool => tool.name), ['mcp__review__library__lookup', 'mcp__review__library__status']);
+      assert.ok(!standard.some(tool => tool.provider?.mcpServer === 'review__library'));
+      assert.ok(inventory.roles.find(role => role.id === 'review-assistant').scopedServers.includes('review__library'));
+      assert.ok(!inventory.roles.find(role => role.id === 'standard').scopedServers?.includes('review__library'));
+      console.log('PASS profile: underscores in a preset server name preserve role isolation');
       for (const server of ['fixture-archive', 'review-notes']) {
         const matches = reviewer.filter(tool => tool.name.startsWith(`mcp__${server}__`));
         assert.deepEqual(matches.map(tool => tool.source), [`@mcp/${server}`, `@mcp/${server}`]);
