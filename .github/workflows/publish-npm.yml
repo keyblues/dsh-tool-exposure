@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dsh: ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4']
+        dsh: ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.1']
     steps:
       - uses: actions/checkout@v6
         with:
@@ -37,13 +37,18 @@ jobs:
           DSH_VERSION: ${{ matrix.dsh }}
         run: |
           packages=("@deepseek-ai/dsh@$DSH_VERSION")
-          if [[ "$DSH_VERSION" == 0.3.* ]]; then
+          if [[ "$DSH_VERSION" != 0.2.* ]]; then
             packages+=("@deepseek-ai/dsh-host-authentication-desktop@$DSH_VERSION")
           fi
           npm install --prefix "$RUNNER_TEMP/dsh-runtime" --no-save --no-package-lock --ignore-scripts "${packages[@]}"
       - run: npm test
         env:
           DSH_TEST_INSTALL_DIR: ${{ runner.temp }}/dsh-runtime
+      - name: Install the previous host for the 0.3 to 0.4 migration
+        if: startsWith(matrix.dsh, '0.4.')
+        run: |
+          npm install --prefix "$RUNNER_TEMP/dsh-previous" --no-save --no-package-lock --ignore-scripts @deepseek-ai/dsh@0.3.0-rc.5
+          echo "DSH_UPGRADE_FROM_DIR=$RUNNER_TEMP/dsh-previous" >> "$GITHUB_ENV"
       - name: Verify fresh install and upgrade from the candidate archive
         env:
           DSH_TEST_INSTALL_DIR: ${{ runner.temp }}/dsh-runtime

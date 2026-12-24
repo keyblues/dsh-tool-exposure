@@ -21,15 +21,17 @@
 | [client.js](../client.js) | 在 `sidebar.panellist` 和 `main` 注册入口与页面，管理草稿、筛选、保存和重新扫描。 |
 | [icon.svg](../icon.svg)、[locale](../locale/) | 插件主图标及 DSH 读取的中英文名称与说明。 |
 
-DSH 0.2 在 `resolve()` 生成工具集前应用策略。DSH 0.3 在 `ToolStep.capture()` 调用 `getAll(agent)` 时应用策略，保留宿主的 `registrations` 接口及原生、PTC 根注册表。插件分别跟踪 `register()` 和 `include()` 提供的工具。目录展示可配置的工具，实际准入仍由宿主逐轮决定。
+DSH 0.2 在 `resolve()` 生成工具集前应用策略。DSH 0.3 和 0.4 在 `ToolStep.capture()` 调用 `getAll(agent)` 时应用策略，保留宿主的 `registrations` 接口及原生、PTC 根注册表。插件分别跟踪 `register()` 和 `include()` 提供的工具。
+
+DSH 0.4 将单项注册查询从 `registered()` 改为公开的 `getRegistration()`。插件按宿主原型选择要覆盖的方法。因为 `restrict()` 只限制继承工具，会话内的 CUA 和按需 MCP 还须在列表和单项查询中同步过滤。测试时要区分 PTC 的两个入口。允许的绑定能通过 `getRegistration()` 读取，但模型只能直接调用 `run_code`。隐藏的工具也不能出现在 `tools:sdk` 中。
 
 宿主在插件管理器就绪或发出 `plugin-manager/changed` 后读取已启用的官方扩展声明。用注册行 ID 与模块名共同定位组合包，缓存结果并在归属变化时刷新目录。没有插件管理器时按实际注册包名和已知模块映射归组。会话内注册的官方 CUA 工具单独检查并过滤，预设预览通过 `computerUse` 和平台配置判断工具名。
 
 读取预设目录时，宿主挂载临时作用域并在读取后释放。创建会话或子代理时，把策略快照保存在当前配置档案的 `dsh-tool-exposure/session-policies/`。恢复会话时按会话 ID 和创建时间读取同一份快照。切换角色、变更预设或注册新工具后，宿主按当前绑定的角色和会话快照重新计算可见性。未绑定预设时，立即使用未列出角色的规则。停用插件会解除已加载会话的限制，重新启用或配置热重载时会恢复已有快照，并重试尚未完成的读取或写入。
 
-预设预览读取提供方的完整候选清单，再按预设当前的根注册表筛选。运行时按会话读取动态提供方的实际条目，确保同名工具回退时使用正确的插件规则。DSH 0.2 和 0.3 直接查询注册表的单项或列表时也会刷新策略。已捕获的当轮工具集保持不变。会话限制覆盖所有继承候选，宿主根注册表仍决定每一轮的最终准入。
+预设预览读取提供方的完整候选清单，再按预设当前的根注册表筛选。运行时按会话读取动态提供方的实际条目，确保同名工具回退时使用正确的插件规则。直接查询注册表的单项或列表时也会刷新策略。已捕获的当轮工具集保持不变。会话限制覆盖所有继承候选，宿主根注册表仍决定每一轮的最终准入。
 
-会话创建时通过 `agent.ctx` 注册作用域监听器。资源名单 `mcp-resource-servers` 依据服务器组规则和当轮可用的共享资源工具裁剪。服务器说明 `mcp:<server>` 核对同一注册作用域的工具。共享工具说明按本轮声明和 PTC 绑定生成。DSH 0.3 增量更新时，隐藏段落标记为 `retire`，由宿主判断它是否曾经生效并处理撤销。`/reset` 同时解除工具限制和监听器，并记录会话的解除状态。
+会话创建时通过 `agent.ctx` 注册作用域监听器。资源名单 `mcp-resource-servers` 依据服务器组规则和当轮可用的共享资源工具裁剪。服务器说明 `mcp:<server>` 核对同一注册作用域的工具。共享工具说明按本轮声明和 PTC 绑定生成。DSH 0.3 和 0.4 增量更新时，隐藏段落标记为 `retire`，由宿主判断它是否曾经生效并处理撤销。`/reset` 同时解除工具限制和监听器，并记录会话的解除状态。
 
 页面提交时携带配置版本。宿主在配置编辑器的写锁内校验，冲突返回 409，重复提交相同结果视为成功。旧版无版本请求仍兼容，没有并发冲突保护。页面请求清单时带 `x-dsh-tool-exposure-catalog: refs-v1`，角色工具中的整数是 `globalTools` 下标，缺少对应角色键表示目录与全局相同，空数组表示该角色目录为空。未带该头时仍返回完整清单。
 
@@ -42,11 +44,30 @@ npm test
 npm pack --dry-run
 ```
 
-DSH 0.3 的清单将官方加载器目录中可识别的工具名放在加载器行的 `deferredTools` 字段中。页面用它显示按需开关、保留单项规则。运行时只将已注册工具交给宿主限制接口。目录解析依赖官方加载器输出的项目格式，升级宿主时需要检查带描述、需规范化和超长的原始工具名。
+DSH 0.3 和 0.4 的清单将官方加载器目录中可识别的工具名放在加载器行的 `deferredTools` 字段中。页面用它显示按需开关、保留单项规则。运行时只将已注册工具交给宿主限制接口。目录解析依赖官方加载器输出的项目格式，升级宿主时需要检查带描述、需规范化和超长的原始工具名。
 
 客户端由 DSH 以单个脚本直接加载。编辑 `policy.js` 后运行 `npm run build`，它仅替换 `client.js` 内两条生成标记之间的内容。请将两份文件一起提交，确保 Git 直接安装可用。构建无需下载依赖。测试和常规打包会拒绝未同步的脚本。
 
-`npm test` 检查宿主策略、静态约定、客户端交互、真实注册服务和系统提示词组装。`dsh headless` 用例捕获发给模拟模型的请求，验证默认开放、白名单关闭，以及新进程用另一份配置恢复原会话。DSH 0.3 还通过官方 MCP 管理器和自定义预设运行两种相反的组策略，核对实际请求中的工具、说明与资源名单。Windows 可复用默认位置安装的 DSH 桌面版。可用 `DSH_NODE_EXECUTABLE` 指定桌面程序，并用 `DSH_TEST_INSTALL_DIR` 指定受测的 DSH 包目录。能找到 DSH CLI 时，集成检查还会启动独立配置档案，验证实际注册和保存过程。未指定宿主目录时，缺少运行依赖的检查会输出 `SKIP`。设置了 `DSH_TEST_INSTALL_DIR` 时，缺少必需的 CLI、工具或提示词模块会使测试失败。完整命令见[设计与验证](redesign.md)。
+`npm test` 检查宿主策略、静态约定、客户端交互、真实注册服务和系统提示词组装。`dsh headless` 用例捕获发给模拟模型的请求，验证默认开放、白名单关闭，以及新进程用另一份配置恢复原会话。DSH 0.3 和 0.4 还通过官方 MCP 管理器和自定义预设运行两种相反的组策略，核对实际请求中的工具、说明与资源名单。Windows 可复用默认位置安装的 DSH 桌面版。可用 `DSH_NODE_EXECUTABLE` 指定桌面程序，并用 `DSH_TEST_INSTALL_DIR` 指定受测的 DSH 包目录。能找到 DSH CLI 时，集成检查还会启动独立配置档案，验证实际注册和保存过程。未指定宿主目录时，缺少运行依赖的检查会输出 `SKIP`。设置了 `DSH_TEST_INSTALL_DIR` 时，缺少必需的 CLI、工具或提示词模块会使测试失败。完整命令见[设计与验证](redesign.md)。
+
+### 验证 0.4 安装与跨版本升级
+
+以下 PowerShell 示例使用 Node.js 24.22.3 和 pnpm 12.16.1。在项目根目录运行，两个宿主分别安装在临时目录内。测试只使用临时配置档案和本机模拟模型。0.4 用例还会直接挂载原生和 PTC 注册表，检查实际请求中的工具、SDK 及 MCP 说明。
+
+```powershell
+$sandbox = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("dsh-check-" + [guid]::NewGuid()))
+$env:DSH_TEST_INSTALL_DIR = Join-Path $sandbox.FullName 'current'
+$env:DSH_UPGRADE_FROM_DIR = Join-Path $sandbox.FullName 'previous'
+npm install --prefix $env:DSH_TEST_INSTALL_DIR --no-save --no-package-lock --ignore-scripts @deepseek-ai/dsh@0.4.0-alpha.1 @deepseek-ai/dsh-host-authentication-desktop@0.4.0-alpha.1
+npm install --prefix $env:DSH_UPGRADE_FROM_DIR --no-save --no-package-lock --ignore-scripts @deepseek-ai/dsh@0.3.0-rc.5
+npm test
+npm pack --pack-destination $sandbox.FullName
+node test/package-smoke.mjs (Get-ChildItem $sandbox.FullName -Filter '*.tgz').FullName
+```
+
+0.4 的归档测试先全新安装，再在 0.3 上用插件 `1.5.3` 保存角色规则。随后用 0.4 打开同一档案、热安装候选包并重启，核对配置版本、隐藏工具和提示词可见性。宿主升级可能改变内置工具，允许列表按新宿主实际提供的工具核对。未指定 `DSH_UPGRADE_FROM_DIR` 时只测同版本热重装。
+
+### Web 预览
 
 使用下面的命令启动独立 DSH Web 预览。终端会输出本机访问地址和 `stopFile` 路径。预览默认运行 30 分钟，可用 `DSH_PREVIEW_MINUTES` 在 1 到 120 分钟内设置时长，或创建 `stopFile` 提前结束。
 
@@ -60,7 +81,7 @@ README 的功能截图使用独立配置中的示例角色、插件和 MCP 服�
 
 更新 `package.json` 的版本并推送后，等对应提交的 Actions 检查通过，再在 GitHub 发布 Release。标签使用 `v` 加完整版本号，例如 `v1.0.2`。
 
-CI 在 DSH `0.2.2-rc.5`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.3.0-rc.3` 和 `0.3.0-rc.4` 的独立 profile 中验证全新安装和保留规则升级，分别从 `1.0.2`、`1.2.0`、`1.4.0` 和 `1.4.1` 升级。升级测试让运行中的插件管理器移除旧版，在官方工具服务上挂载标准角色，再安装并启用候选归档。先验证热启用结果与规则，再重启宿主核对持久化状态。0.3 集成测试还在临时宿主中加载官方桌面认证模块，用随机测试凭据验证保存、回读和清理。
+CI 在 DSH `0.2.2-rc.5`、`0.3.0-rc.1` 至 `0.3.0-rc.5` 和 `0.4.0-alpha.1` 的独立 profile 中验证全新安装和保留规则升级。升级起点见 [package-smoke.mjs](../test/package-smoke.mjs)。测试让运行中的插件管理器移除旧版，在官方工具服务上挂载标准角色，再安装并启用候选归档。先验证热启用结果与规则，再重启宿主核对持久化状态。0.3 和 0.4 集成测试还加载官方桌面认证模块，用随机测试凭据验证保存、回读和清理。
 
 Cordis 卸载工具服务时，普通查询已无法获取服务，但旧服务仍可能等待会话等依赖释放。此时直接构造 ToolsService 子类会报 `service "tools" has been registered`。注册入口通过非严格查询找到原服务，等待其所有者完成卸载。排查升级时应区分 pnpm 安装结果和插件管理器的 `enable` 结果。
 

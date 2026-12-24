@@ -59,6 +59,8 @@ for (let attempt = 0; attempt < 30 && !root.get('tools'); attempt += 1) await ne
 const tools = root.get('tools');
 if (pipeline) tools.setRoot(new pipeline.NativeToolRegistry());
 assert.ok(tools instanceof ToolsService, 'tracking service retains the official ToolsService');
+assert.equal(typeof tools.getRegistration, typeof ToolsService.prototype.getRegistration,
+  'only expose the public registration lookup on hosts that provide it');
 console.log('PASS registry: starts as the official ToolsService with source tracking');
 let ownerContext;
 const ownerFiber = root.plugin({ inject: ['tools'], apply(ctx) { ownerContext = ctx; } });
@@ -225,8 +227,13 @@ try {
         assert.deepEqual(blocked.declarations.map(t => t.name), ['run_code']);
         assert.ok(!ptc.bindings(ptcAgent, blocked).some(tool => tool.name === 'cua'));
         assert.equal(tools.registrations.get('cua', ptcAgent), undefined);
+        if (tools.getRegistration) assert.equal(tools.getRegistration('cua', ptcAgent), undefined);
         Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig({}), { force: true });
         assert.ok(ptc.bindings(ptcAgent, capture()).some(tool => tool.name === 'cua'));
+        if (tools.getRegistration) {
+          assert.equal(tools.getRegistration('cua', ptcAgent)?.name, 'cua');
+          assert.equal(tools.get('cua', ptcAgent), undefined, 'PTC bindings are not direct calls');
+        }
         await raw.dispose();
         Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig(savedRules), { force: true });
         computerUse.providerName = undefined;
@@ -341,6 +348,13 @@ try {
     const { agent: switching, binding } = openAgent(presetA.key);
     assert.ok(executable('notes_status', switching));
     const revision = tools.catalogRevision;
+    if (tools.getRegistration) {
+      binding.rebind(presetB.key);
+      assert.equal(tools.getRegistration('notes_status', switching), undefined);
+      binding.rebind(presetA.key);
+      assert.equal(tools.getRegistration('notes_status', switching)?.name, 'notes_status');
+      console.log('PASS registry: getRegistration refreshes the role before a step or change event');
+    }
     binding.rebind(presetB.key);
     const registered = pipeline ? tools.registrations : tools;
     const listRegistered = () => pipeline ? registered.getAll(switching) : tools.definitions(switching);
@@ -691,6 +705,7 @@ try {
           assert.equal(promptTools.get(loaded, mcpAgent), undefined);
           assert.ok(!renderPrompt(await assembleStep()).includes('- lookup'));
           setLibrary('open', 'off');
+          if (promptTools.getRegistration) assert.equal(promptTools.getRegistration(loaded, mcpAgent), undefined);
           const hidden = await assembleStep();
           assert.ok(!hidden.tools.some(t => t.name.startsWith('mcp__library__')));
           assert.equal(promptTools.get(loaded, mcpAgent), undefined);

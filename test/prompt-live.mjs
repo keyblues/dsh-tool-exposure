@@ -5,14 +5,16 @@
  * two real stdio MCP fixture servers (both sending instructions), and a local
  * mock model endpoint that records the exact request DSH sends.
  *
- * The runner creates a bare agent. The final two cases also mount a custom
- * preset before the first turn and exercise the official connector manager.
+ * The runner creates a bare agent. The role cases mount a custom preset
+ * before the first turn and exercise the official connector manager.
  *   - control run: the default open fallback reproduces the upstream pollution
  *     (server listing plus per-server instructions in the system prompt);
  *   - closed run: `unlisted: closed` hides every managed tool and every MCP
  *     prompt section, and the actual model request carries none of them.
  *   - resumed run: a new DSH process with the open default adopts that same
  *     closed session and keeps its original tools and prompt policy.
+ *   - role runs: verify global and scoped MCP policies and, on 0.4, the
+ *     direct native allow list and PTC SDK bindings sent to the model.
  *
  * Run: node test/prompt-live.mjs
  */
@@ -189,7 +191,7 @@ writeFileSync(closeAllOverlay, JSON.stringify([
 
 // Mount through the host's own registry. Wait for Settings-managed clients
 // just as the web host does before sending the first model request.
-function roleOverlay(mode) {
+function roleOverlay(mode, root) {
   const hook = join(profile, 'node_modules', 'fixture-mount-role');
   mkdirSync(hook, { recursive: true });
   writeFileSync(join(hook, 'package.json'), JSON.stringify({ name: 'fixture-mount-role', type: 'module', main: 'index.js' }));
@@ -211,6 +213,7 @@ export function apply(ctx) {
       { id: 'fixture-manager', name: '@deepseek-ai/dsh-mcp-manager', config: { servers: { connector: transportFor(docsFixture) } } },
       { id: 'fixture-role', name: '@deepseek-ai/dsh-agent-preset', config: {
         id: 'custom-review', name: '自定义评审', plugins: [
+          ...(root ? [root] : []),
           { id: 'role-only-client', name: '@deepseek-ai/dsh-mcp-client',
             config: { ...transportFor(archiveFixture), serverName: 'role-only', failOnStartupError: true } },
         ],
@@ -403,7 +406,7 @@ try {
   if (cuaEntries.length) console.log('PASS prompt live: desktop CUA declaration and guidance follow open, closed and restored policies');
   if (upstreamHadCuaSkill) console.log('PASS prompt live: hidden desktop CUA omits the built-in computer-use skill');
   console.log('PASS prompt live: reopening the same session preserves its tools and MCP prompt policy');
-  if (cliManifest.version.startsWith('0.3.')) {
+  if (!cliManifest.version.startsWith('0.2.')) {
     for (const mode of ['allow', 'open']) {
       const { request } = await runHeadless('custom role ' + mode, ['--patch', roleOverlay(mode)]);
       const prompt = systemPromptOf(request);
@@ -417,6 +420,27 @@ try {
       if (mode === 'open') assert.ok(prompt.includes(JSON.stringify(expected)));
       console.log('PASS prompt live: custom preset and official MCP manager in ' + mode + ' mode');
     }
+  }
+  if (cliManifest.version.startsWith('0.4.')) {
+    // 0.4 presets mount their own registry directly. Check the request sent
+    // to the model, including bindings advertised only in the PTC SDK.
+    const native = roleOverlay('open', {
+      id: 'native', name: '@deepseek-ai/dsh-tool-registry-native',
+      config: { allow: ['mcp__fixture__docs__lookup', 'mcp__connector__lookup'] },
+    });
+    const { request } = await runHeadless('native preset allow list', ['--patch', native]);
+    assert.deepEqual([...toolNamesOf(request)], ['mcp__fixture__docs__lookup']);
+    assert.match(systemPromptOf(request), /### MCP server: fixture__docs/);
+    assert.doesNotMatch(systemPromptOf(request), /### MCP server: (connector|fixture-archive|role-only)|## MCP resource servers/);
+
+    const ptc = roleOverlay('allow', { id: 'ptc', name: '@deepseek-ai/dsh-tool-registry-ptc' });
+    const { request: program } = await runHeadless('PTC preset SDK', ['--patch', ptc]);
+    assert.deepEqual([...toolNamesOf(program)], ['run_code']);
+    const sdk = systemPromptOf(program);
+    assert.ok(sdk.includes('tools.mcp__connector__lookup') && sdk.includes('tools["mcp__role-only__status"]'));
+    assert.match(sdk, /### MCP server: role-only/);
+    assert.doesNotMatch(sdk, /fixture__docs|fixture-archive|## MCP resource servers/);
+    console.log('PASS prompt live: explicit native and PTC roots respect both preset and role restrictions');
   }
 } finally {
   await new Promise((closed) => mock.close(closed));

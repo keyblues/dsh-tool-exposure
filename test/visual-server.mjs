@@ -7,7 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runProfileSmoke } from './profile-smoke.mjs';
 
-if (process.platform === 'win32' && !process.versions.electron) {
+const useDesktopRuntime = process.env.DSH_NODE_EXECUTABLE || !process.env.DSH_TEST_INSTALL_DIR;
+if (process.platform === 'win32' && !process.versions.electron && useDesktopRuntime) {
   const executable = process.env.DSH_NODE_EXECUTABLE || join(process.env.LOCALAPPDATA, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe');
   const result = spawnSync(executable, [fileURLToPath(import.meta.url)], {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: 'inherit', windowsHide: true,
