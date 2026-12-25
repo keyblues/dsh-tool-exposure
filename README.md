@@ -88,7 +88,7 @@ DSH 会把 MCP 服务器名单与每个服务器的 instructions 直接写进系
 - 查找工具、处理草稿与升级插件。[使用指南](docs/usage.md)
 - 查看分组顺序、角色规则及 YAML 示例。[配置参考](docs/configuration.md)
 - 查看架构决策、兼容性、测量数据和回滚方法。[1.3.0 设计与验证](docs/redesign.md)
-- 了解本地调试、测试和发布流程。[开发指南](docs/development.md)
+- 了解[协作约定](docs/development.md#协作约定)、[本地检查](docs/development.md#运行检查)和[版本发布规则](docs/development.md#发布-npm-包)。
 
 Tool Exposure manages which inherited tools each DeepSeek Harness agent preset can see, and hides the matching MCP server prompt text along with the tools. Saved policies apply to new sessions.
 

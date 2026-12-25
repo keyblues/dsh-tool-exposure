@@ -2,6 +2,21 @@
 
 [返回首页](../README.md) · [配置参考](configuration.md)
 
+## 协作约定
+
+在源码仓库中先读根目录的 `AGENTS.md`。一个分支只处理一个主题，提交前检查 `git status -sb` 和 `git diff --check`。保留已有工作，不夹带无关格式化、调试输出、配置档案或打包产物。
+
+| 对象 | 约定 | 示例 |
+| --- | --- | --- |
+| 工作分支 | 从约定基线创建 `codex/<topic>`，主题用小写英文和连字符，宿主版本可保留小数点 | `codex/role-visibility`、`codex/dsh-0.4` |
+| 提交与 PR 标题 | `type(scope): 摘要`，可省略作用域。破坏性变更在冒号前加 `!`，正文说明迁移方法 | `fix(mcp): 修复切换角色后的提示词残留`、`docs: 补充升级步骤` |
+| 插件包 | `package.json` 中的 `dsh-tool-exposure` 是唯一 npm 包名，插件版本独立于 DSH 宿主版本 | `dsh-tool-exposure@1.6.0-alpha.0` |
+| 测试与代码 | 沿用两空格缩进、原生 JS 和单引号。复现缺陷后在对应层补回归用例 | 策略用 `test/host-policy.mjs`，页面用 `test/client-smoke.mjs` |
+
+提交与 PR 的类型使用 `feat`、`fix`、`docs`、`refactor`、`perf`、`test`、`build`、`ci`、`chore`、`style` 或 `revert`。作用域用小写字母、数字、点和连字符。摘要写清行为变化。PR 按模板说明影响、升级方式、实际测试结果和跳过项。分支与提交命名由评审核对，CI 自动检查 PR 标题。
+
+调整宿主支持范围时，让 `engines.dsh` 与 `@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-scope` 两项 peer 范围保持一致。同步更新 CI 矩阵和安装说明。界面调整同步中英文文案。改变用户操作或配置语义时，更新[使用指南](usage.md)或[配置参考](configuration.md)。
+
 ## 在本地调试
 
 使用 Node.js 24.9 或更高版本和兼容的 DSH。该项目以原生 JavaScript 加载，宿主提供 `@deepseek-ai/dsh-tools` 和 `@deepseek-ai/dsh-scope`。
@@ -37,11 +52,13 @@ DSH 0.4 将单项注册查询从 `registered()` 改为公开的 `getRegistration
 
 ## 运行检查
 
+在源码仓库执行 `npm run check` 即可离线核对包信息、版本规则、生成代码和静态约定，无需安装 DSH。新增发布文件先加入 Git 索引，再运行 `npm run check:pack`。它会对照 `package.json` 的 `files` 和 Git 跟踪的文件，找出漏打包或误打包的文件。`codex/**` 分支推送运行这两组快速检查。PR、`main` 推送和发布 Release 还运行宿主矩阵。
+
 ```sh
-npm install
+npm install --no-package-lock
 npm run build
 npm test
-npm pack --dry-run
+npm run check:pack
 ```
 
 DSH 0.3 和 0.4 的清单将官方加载器目录中可识别的工具名放在加载器行的 `deferredTools` 字段中。页面用它显示按需开关、保留单项规则。运行时只将已注册工具交给宿主限制接口。目录解析依赖官方加载器输出的项目格式，升级宿主时需要检查带描述、需规范化和超长的原始工具名。
@@ -79,7 +96,19 @@ README 的功能截图使用独立配置中的示例角色、插件和 MCP 服�
 
 ## 发布 npm 包
 
-更新 `package.json` 的版本并推送后，等对应提交的 Actions 检查通过，再在 GitHub 发布 Release。标签使用 `v` 加完整版本号，例如 `v1.0.2`。
+**Git 标签和 GitHub Release 标题都只写 `v` 加完整插件版本。** 名称逐字相同，不能加包名、DSH 版本、空格或更新摘要。比如 `dsh-tool-exposure v1.5.3` 和 `v1.5.3 · 兼容性修复` 都应写成 `v1.5.3`。
+
+| `package.json` 版本 | 标签与标题 | GitHub 预发布 | npm 渠道 |
+| --- | --- | --- | --- |
+| `1.5.3` | `v1.5.3` | 不勾选 | `latest` |
+| `1.6.0-alpha.0` | `v1.6.0-alpha.0` | 勾选 | `next` |
+
+1. **定版。** 修复递增补丁号，向后兼容的功能递增次版本，破坏性变更递增主版本。正式版格式为 `X.Y.Z`。预发布可追加 `-alpha.N`、`-beta.N` 或 `-rc.N`。数字不得有多余的前导零。普通提交无需改版本。
+2. **写正文。** 将源码仓库的 `.github/RELEASE_TEMPLATE.md` 复制到仓库外。填写「变更内容」「兼容与升级」「验证结果」，保留三个二级标题。执行 `npm run release:check -- ../release-notes.md` 检查正文并预览标题、预发布标记和渠道。此命令只读本地文件。
+3. **核对候选包。** 运行 `npm test` 和 `npm run check:pack`。确认目标提交通过完整宿主矩阵，版本未发布。经授权后在该提交创建并推送同名标签，禁止移动已发布标签。
+4. **发布。** 在 GitHub 选择已核对的标签，照预览填写标题和预发布标记，粘贴正文。先保存草稿并复核，再发布。发布后检查 Actions 结果及 npm 渠道。
+
+工作流在收到 `release.published` 事件后校验标签、标题、预发布标记和正文。校验失败会阻止本次 npm 发布。GitHub 网页仍能保存不规范的标题，手动编辑已发布的 Release 也不会触发发布。历史正文无需套用新模板。
 
 CI 在 DSH `0.2.2-rc.5`、`0.3.0-rc.1` 至 `0.3.0-rc.5` 和 `0.4.0-alpha.1` 的独立 profile 中验证全新安装和保留规则升级。升级起点见 [package-smoke.mjs](../test/package-smoke.mjs)。测试让运行中的插件管理器移除旧版，在官方工具服务上挂载标准角色，再安装并启用候选归档。先验证热启用结果与规则，再重启宿主核对持久化状态。0.3 和 0.4 集成测试还加载官方桌面认证模块，用随机测试凭据验证保存、回读和清理。
 

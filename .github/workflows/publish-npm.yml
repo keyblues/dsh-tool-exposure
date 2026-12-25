@@ -2,8 +2,9 @@ name: Verify package and publish to npm
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
-    branches: [main]
+    branches: [main, 'codex/**']
   release:
     types: [published]
 
@@ -15,7 +16,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  standards:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check project conventions and generated files
+        run: npm run check
+      - name: Check PR title or published Release
+        if: github.event_name == 'pull_request' || github.event_name == 'release'
+        run: node scripts/project-check.mjs --github
+      - name: Verify the npm file list
+        run: npm run check:pack
+
   test:
+    needs: standards
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -55,7 +76,7 @@ jobs:
           PACKAGE_DIR: ${{ runner.temp }}/dsh-package
         run: |
           mkdir -p "$PACKAGE_DIR"
-          npm pack --ignore-scripts --pack-destination "$PACKAGE_DIR"
+          npm pack --ignore-scripts --json --pack-destination "$PACKAGE_DIR" | node test/package-files.mjs
           node test/package-smoke.mjs "$PACKAGE_DIR"/*.tgz
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'release' && matrix.dsh == '0.3.0-rc.4'
@@ -66,7 +87,7 @@ jobs:
           overwrite: true
 
   publish:
-    if: github.event_name == 'release' && github.repository == 'keyblues/dsh-tool-exposure'
+    if: github.event_name == 'release' && github.event.action == 'published' && github.repository == 'keyblues/dsh-tool-exposure'
     needs: test
     runs-on: ubuntu-latest
     permissions:
@@ -87,19 +108,16 @@ jobs:
           path: ${{ runner.temp }}/dsh-package
       - name: Check the release archive
         id: package
-        env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          PRERELEASE: ${{ github.event.release.prerelease }}
         run: |
           node --input-type=module <<'NODE'
           import { createHash } from 'node:crypto';
           import { appendFileSync, readFileSync } from 'node:fs';
           import { join } from 'node:path';
+          import { checkRelease } from './scripts/project-check.mjs';
 
-          const { name, version } = JSON.parse(readFileSync('package.json', 'utf8'));
-          if (process.env.RELEASE_TAG !== `v${version}`) {
-            throw new Error(`Release tag ${process.env.RELEASE_TAG} must match v${version}`);
-          }
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
+          const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'));
+          const { name, version, distTag } = checkRelease(pkg, event);
 
           const archive = join(process.env.RUNNER_TEMP, 'dsh-package', `${name}-${version}.tgz`);
           const integrity = `sha512-${createHash('sha512').update(readFileSync(archive)).digest('base64')}`;
@@ -115,17 +133,11 @@ jobs:
             throw new Error(`npm registry lookup failed with HTTP ${response.status}`);
           }
 
-          const prerelease = process.env.PRERELEASE === 'true' || version.includes('-');
-          appendFileSync(process.env.GITHUB_OUTPUT, `archive=${archive}\npublish=${!response.ok}\nprerelease=${prerelease}\n`);
+          appendFileSync(process.env.GITHUB_OUTPUT, `archive=${archive}\npublish=${!response.ok}\ndist_tag=${distTag}\n`);
           NODE
       - name: Publish via npm Trusted Publishing
         if: steps.package.outputs.publish == 'true'
         env:
           ARCHIVE: ${{ steps.package.outputs.archive }}
-          PRERELEASE: ${{ steps.package.outputs.prerelease }}
-        run: |
-          if [[ "$PRERELEASE" == true ]]; then
-            npm publish "$ARCHIVE" --ignore-scripts --tag next
-          else
-            npm publish "$ARCHIVE" --ignore-scripts
-          fi
+          DIST_TAG: ${{ steps.package.outputs.dist_tag }}
+        run: npm publish "$ARCHIVE" --ignore-scripts --tag "$DIST_TAG"

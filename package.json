@@ -66,8 +66,11 @@
   "scripts": {
     "bench": "node --expose-gc test/benchmark.mjs",
     "build": "node scripts/build-client.mjs",
-    "prepack": "node scripts/build-client.mjs --check",
-    "test": "node scripts/build-client.mjs --check && node test/host-policy.mjs && node test/static-checks.mjs && node test/client-smoke.mjs && node test/registry-integration.mjs && node test/prompt-live.mjs"
+    "check": "node scripts/project-check.mjs && node --test test/project-check.mjs && node scripts/build-client.mjs --check && node test/static-checks.mjs",
+    "check:pack": "npm pack --dry-run --json | node test/package-files.mjs",
+    "release:check": "node scripts/project-check.mjs --notes",
+    "prepack": "node scripts/project-check.mjs && node scripts/build-client.mjs --check",
+    "test": "npm run check && node test/host-policy.mjs && node test/client-smoke.mjs && node test/registry-integration.mjs && node test/prompt-live.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": ">=0.2.2-alpha.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0",
