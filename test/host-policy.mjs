@@ -134,6 +134,7 @@ check('official bundles: merge terminal modules, distinguish subagent providers 
     row('terminal_open', 'dsh-tool-terminal'), row('user_terminal_read', 'dsh-terminal-panel'),
     row('renamed_codex', 'dsh-tool-subagent', 'codex'), row('subagent', 'dsh-tool-subagent', 'spawn'),
     row('cua', 'dsh-cua-windows'), row('ralph', 'dsh-tool-ralph'),
+    row('session_search', 'dsh-tool-session-query'),
   ];
   const terminal = '@plugin/@deepseek-ai/dsh-experimental-terminal-bundle';
   const codex = '@plugin/@deepseek-ai/dsh-subagent-codex';
@@ -147,6 +148,7 @@ check('official bundles: merge terminal modules, distinguish subagent providers 
   eq(index.owner.get('subagent'), '@official/core', 'native subagent');
   eq(index.owner.get('cua'), '@plugin/@deepseek-ai/dsh-cua-bundle', 'raw CUA');
   eq(index.owner.get('ralph'), '@plugin/@deepseek-ai/dsh-experimental-ralph-bundle', 'Ralph');
+  eq(index.owner.get('session_search'), '@plugin/@deepseek-ai/dsh-experimental-session-search', 'session search');
   eq([...T.resolveRolePolicy(config, 'chat', index).visible], ['user_terminal_read'], 'legacy off plus exceptions');
   eq([...T.resolveRolePolicy(config, 'other', index).hidden], ['renamed_codex'], 'legacy on plus override');
 });
@@ -1441,6 +1443,32 @@ check('filterMcpPresentation: 按服务器裁剪 section，其余不动，输入
   ok(filtered.sections[1].text.endsWith('["yakit"].'), 'ida removed from the listing, yakit kept');
   eq(filtered.sections[1].interpolate, false, 'interpolate flag preserved');
   eq(assembly.sections.length, 4, 'input assembly untouched');
+});
+
+check('session search and CUA guidance follow the captured native or PTC step', () => {
+  const search = { name: 'tool:session-query', text: 'Use session_search, session_trace or session_event_read.' };
+  const cua = { name: 'computer-use:dsh-cua', text: 'Use computer-use.' };
+  const other = { name: 'project', text: 'For session_search see our guide.' };
+  const assembly = { sections: [search, cua, other] };
+  const view = makeView();
+  ok(T.filterMcpPresentation(assembly, view) === assembly, 'unrestricted guidance keeps the original bytes');
+  const captured = root => ({
+    toolStep: {
+      agent: { ctx: { tools: { selectBaseRoot: () => root, registrations: { getAll: () => [{ name: 'session_trace' }] } } } },
+      declarations: [{ name: 'run_code' }],
+    },
+  });
+  const native = T.filterMcpPresentation(assembly, view, captured({}));
+  eq(native.sections, [other], 'native run_code does not imply PTC bindings');
+  const ptc = captured({ bindings: () => [{ name: 'session_event_read' }, { name: 'cua' }] });
+  const partial = T.filterMcpPresentation(assembly, view, ptc);
+  eq(partial.sections.slice(1), [cua, other], 'PTC binding keeps its guidance');
+  ok(partial.sections[0].text.includes('session_event_read'), 'admitted history tool mentioned');
+  ok(!/session_search|session_trace/.test(partial.sections[0].text), 'unavailable history tools omitted');
+  const restricted = makeView({ hidden: ['session_event_read'] });
+  eq(T.filterMcpPresentation(assembly, restricted, ptc).sections, [cua, other], 'a binding cannot widen a role rule');
+  const restored = T.filterMcpPresentation({ sections: [other] }, view, undefined, undefined, true, assembly.sections);
+  eq(restored.sections.filter(s => s.retire).map(s => s.name), [search.name, cua.name], 'retire detached guidance only');
 });
 
 check('filterMcpPresentation: non-Error admission failures stay fail-closed', () => {

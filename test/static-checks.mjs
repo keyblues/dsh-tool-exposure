@@ -165,6 +165,12 @@ check('manifest: package.json declares the bundle and client halves', () => {
   ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-sidebar'), 'sidebar inject');
 });
 
+check('manifest: both shared host packages match the DSH version range', () => {
+  for (const name of ['@deepseek-ai/dsh-tools', '@deepseek-ai/dsh-scope']) {
+    eq(pkg.peerDependencies[name], pkg.engines.dsh, name);
+  }
+});
+
 check('manifest: cordis.patch.yml row matches the package', () => {
   ok(patchText.includes('id: tool-exposure'), 'row id');
   ok(patchText.includes("name: 'dsh-tool-exposure'"), 'row name');

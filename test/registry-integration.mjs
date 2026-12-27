@@ -59,6 +59,8 @@ for (let attempt = 0; attempt < 30 && !root.get('tools'); attempt += 1) await ne
 const tools = root.get('tools');
 if (pipeline) tools.setRoot(new pipeline.NativeToolRegistry());
 assert.ok(tools instanceof ToolsService, 'tracking service retains the official ToolsService');
+assert.equal(typeof tools.getRegistration, typeof ToolsService.prototype.getRegistration,
+  'only expose the public registration lookup on hosts that provide it');
 console.log('PASS registry: starts as the official ToolsService with source tracking');
 let ownerContext;
 const ownerFiber = root.plugin({ inject: ['tools'], apply(ctx) { ownerContext = ctx; } });
@@ -206,6 +208,13 @@ try {
         Host.applyAgentPolicy(root, chat, exception, { force: true });
         assert.deepEqual((await schemaNames(chat)).sort(), ['cua_run_code', 'keep_local']);
         assert.ok(tools.get('cua_run_code', chat));
+        assert.equal(Host.shouldHideCuaForScope(root, chat), false);
+        const unsetRoot = chat.ctx.tools.setRoot({ include: () => () => {}, get: () => undefined, getAll: () => [] });
+        try {
+          assert.equal(Host.shouldHideCuaForScope(root, chat), true, 'a native root can also hide the CUA skill');
+        } finally {
+          await unsetRoot();
+        }
       } finally {
         await removeProgram();
         await local.dispose();
@@ -225,8 +234,14 @@ try {
         assert.deepEqual(blocked.declarations.map(t => t.name), ['run_code']);
         assert.ok(!ptc.bindings(ptcAgent, blocked).some(tool => tool.name === 'cua'));
         assert.equal(tools.registrations.get('cua', ptcAgent), undefined);
+        if (tools.getRegistration) assert.equal(tools.getRegistration('cua', ptcAgent), undefined);
         Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig({}), { force: true });
         assert.ok(ptc.bindings(ptcAgent, capture()).some(tool => tool.name === 'cua'));
+        assert.equal(Host.shouldHideCuaForScope(root, ptcAgent), false, 'PTC CUA bindings retain their skill');
+        if (tools.getRegistration) {
+          assert.equal(tools.getRegistration('cua', ptcAgent)?.name, 'cua');
+          assert.equal(tools.get('cua', ptcAgent), undefined, 'PTC bindings are not direct calls');
+        }
         await raw.dispose();
         Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig(savedRules), { force: true });
         computerUse.providerName = undefined;
@@ -341,6 +356,13 @@ try {
     const { agent: switching, binding } = openAgent(presetA.key);
     assert.ok(executable('notes_status', switching));
     const revision = tools.catalogRevision;
+    if (tools.getRegistration) {
+      binding.rebind(presetB.key);
+      assert.equal(tools.getRegistration('notes_status', switching), undefined);
+      binding.rebind(presetA.key);
+      assert.equal(tools.getRegistration('notes_status', switching)?.name, 'notes_status');
+      console.log('PASS registry: getRegistration refreshes the role before a step or change event');
+    }
     binding.rebind(presetB.key);
     const registered = pipeline ? tools.registrations : tools;
     const listRegistered = () => pipeline ? registered.getAll(switching) : tools.definitions(switching);
@@ -590,14 +612,18 @@ try {
           serverSection('old-preset', 'Old instructions', service);
           service.section({ name: 'mcp:old-preset:tools', order: promptOrder, text: 'Old loader' });
           service.section({ name: 'old-preset', order: promptOrder, text: 'Use mcp__old-preset__* tools.' });
+          service.section({ name: 'tool:session-query', order: promptOrder, text: 'Use session_search.' });
+          oldPreset.ctx.tools.register(definition('session_search'));
           service.section({ name: 'untouched', order: promptOrder, text: 'Other plugin' });
           await commit();
           assert.ok(active().includes('mcp:old-preset:tools'));
+          assert.ok(session.state.sections.some(s => s.name === 'tool:session-query'));
           link.rebind({});
           session = { ...session, state: structuredClone(session.state) };
           const removed = await commit();
           assert.deepEqual(active(), expected, 'detached preset must not leave committed MCP sections behind');
           assert.ok(!session.state.sections.some(s => s.name === 'old-preset'));
+          assert.ok(!session.state.sections.some(s => s.name === 'tool:session-query'));
           assert.ok(session.state.sections.some(s => s.name === 'untouched'));
           assert.ok(!JSON.stringify(removed).includes('Old instructions'));
           assert.deepEqual(await commit(), []);
@@ -691,6 +717,7 @@ try {
           assert.equal(promptTools.get(loaded, mcpAgent), undefined);
           assert.ok(!renderPrompt(await assembleStep()).includes('- lookup'));
           setLibrary('open', 'off');
+          if (promptTools.getRegistration) assert.equal(promptTools.getRegistration(loaded, mcpAgent), undefined);
           const hidden = await assembleStep();
           assert.ok(!hidden.tools.some(t => t.name.startsWith('mcp__library__')));
           assert.equal(promptTools.get(loaded, mcpAgent), undefined);
@@ -718,12 +745,100 @@ try {
         const scopedPrompt = presetScope.ctx.get('systemPrompt');
         const disposePresetNote = serverSection('ida', presetNote, scopedPrompt);
         const disposeNotes = serverSection('review-notes', 'Instructions only.', scopedPrompt);
+        // No server-specific tool or mcp:<server> section accompanies this provider.
+        const removeOnly = registerResource(presetScope.ctx, 'only-resources', 'Only resources');
+        const previousPresets = activePresetImpl;
+        const resourceAgent = {};
+        const resourceScope = createScope(promptOwner, resourceAgent, { parent: presetScopeKey });
+        resourceAgent.ctx = resourceScope.ctx;
+        try {
+          activePresetImpl = {
+            composedPreset: () => 'reviewer',
+            list: () => [{ id: 'reviewer' }, { id: 'other' }],
+            mount(ctx, id) {
+              if (id === 'reviewer') bindScopeParent(scopeOf(ctx), presetScopeKey);
+            },
+          };
+          const open = Host.normalizeConfig({});
+          for (const compact of [false, true]) {
+            const inventory = await Host.buildInventory(promptRoot, open, { compact });
+            const reviewer = inventory.roles.find(role => role.id === 'reviewer');
+            const other = inventory.roles.find(role => role.id === 'other');
+            assert.deepEqual(reviewer.scopedServers, ['ida', 'only-resources', 'review-notes']);
+            assert.ok(!other.scopedServers?.includes('only-resources'));
+            assert.ok(!inventory.mcpServers.some(server => server.name === 'only-resources'));
+          }
+          const effective = async (config, role) => {
+            const result = await Host.buildEffective(promptRoot, config, role);
+            return result.servers.find(server => server.name === 'only-resources');
+          };
+          assert.equal((await effective(open, 'reviewer')).visible, true);
+          assert.equal(await effective(open, 'other'), undefined);
+          assert.ok(renderPrompt(await assembleStep(resourceAgent)).includes('only-resources'));
+          const hidden = Host.normalizeConfig({ roles: { reviewer: {
+            mode: 'open', groups: { '@mcp/only-resources': 'off' },
+          } } });
+          Host.applyAgentPolicy(promptRoot, resourceAgent, hidden, { force: true });
+          assert.equal((await effective(hidden, 'reviewer')).visible, false);
+          assert.ok(!renderPrompt(await assembleStep(resourceAgent)).includes('only-resources'));
+          const result = await listResources(resourceAgent, 'only-resources');
+          assert.equal(result.resources[0].name, 'Only resources', 'hiding a listing does not revoke resource access');
+          console.log('PASS registry: resource-only preset visibility and role isolation');
+        } finally {
+          activePresetImpl = previousPresets;
+          await resourceScope.dispose();
+          await removeOnly();
+        }
         const inspected = await promptTools.inspectPreset({
           async mount(ctx) { bindScopeParent(scopeOf(ctx), presetScopeKey); },
         }, 'reviewer');
         assert.deepEqual(inspected.scopedServers, ['ida', 'review-notes']);
         await disposeNotes();
         registerResource(presetScope.ctx, 'ida', 'Preset notes');
+        // Use a separate agent so switching this server cannot replace the next test's policy snapshot.
+        const libraryAgent = {};
+        const libraryScope = createScope(promptOwner, libraryAgent, { parent: presetScopeKey });
+        libraryAgent.ctx = libraryScope.ctx;
+        const serverName = 'review__library';
+        const loader = 'mcp__review__library__load_tools';
+        const loaded = 'mcp__review__library__lookup';
+        const clientModule = '@deepseek-ai/dsh-mcp-client';
+        const registration = register(presetScope.ctx, clientModule, loader, { serverName });
+        const instructions = serverSection(serverName, 'Library instructions.', scopedPrompt);
+        const catalog = scopedPrompt.section({
+          name: 'mcp:review__library:tools', order: promptOrder, text: 'Library tool catalog.',
+        });
+        const resource = registerResource(presetScope.ctx, serverName, 'Library resources');
+        try {
+          if (pipeline) register(libraryScope.ctx, clientModule, loaded, { serverName });
+          const setLibrary = (mode, value) => Host.applyAgentPolicy(promptRoot, libraryAgent,
+            Host.normalizeConfig({ roles: { reviewer: { mode, groups: { '@mcp/review__library': value } } } }),
+            { force: true });
+          setLibrary('allow', 'on');
+          const allowed = await assembleStep(libraryAgent);
+          assert.ok(allowed.tools.some(tool => tool.name === loader));
+          assert.ok(renderPrompt(allowed).includes('Library instructions.'));
+          assert.ok(renderPrompt(allowed).includes('Library tool catalog.'));
+          assert.ok(!renderPrompt(allowed).includes(presetNote));
+          if (pipeline) assert.ok(promptTools.get(loaded, libraryAgent));
+          setLibrary('open', 'off');
+          const hidden = await assembleStep(libraryAgent);
+          assert.ok(!hidden.tools.some(tool => [loader, loaded].includes(tool.name)));
+          assert.doesNotMatch(renderPrompt(hidden), /review__library|Library instructions|Library tool catalog/);
+          assert.ok(renderPrompt(hidden).includes(presetNote));
+          if (pipeline) {
+            assert.equal(promptTools.get(loaded, libraryAgent), undefined);
+            setLibrary('allow', 'on');
+            assert.ok(promptTools.get(loaded, libraryAgent));
+          }
+          console.log('PASS registry: a preset MCP switch covers the loader, agent tools, instructions and catalog');
+        } finally {
+          await libraryScope.dispose();
+          await registration.dispose();
+          await catalog();
+          await instructions();
+          await resource();
+        }
         let updateDuringAssembly = false;
         const updatedNote = 'Scoped documentation registered during the previous assembly.';
         scopedAgent.ctx.on('system-prompt/assemble', (assembly, _context, next) => {

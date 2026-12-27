@@ -2,6 +2,7 @@ import { ToolsService } from '@deepseek-ai/dsh-tools';
 import { createScope, scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope';
 import { providerFromContext, extensionRows, bundleProvider } from './providers.js';
 import { agentCuaTool, withCua } from './host/cua.js';
+import { MCP_SERVER_NAME } from './policy.js';
 import { optionalService } from './host/services.js';
 import { admittedToolNames, deferredMcpTools, MCP_SECTION } from './host/prompts.js';
 import { APPLIED, readAgentState } from './host/agents.js';
@@ -37,6 +38,22 @@ function inspectPrompt(systemPrompt, scope) {
   }
 }
 
+// A preset may register a resource provider directly, with neither dedicated
+// tools nor an mcp:<server> section. Read its names before the scope unmounts.
+function inspectPresetPrompt(ctx, scope) {
+  const info = inspectPrompt(optionalService(ctx, 'systemPrompt'), scope);
+  if (info.completePrompt) return info;
+  const layers = optionalService(ctx, 'mcpResources')?.layers;
+  if (typeof layers?.chainLayers !== 'function') return info;
+  const names = new Set(info.scopedServers);
+  for (const layer of layers.chainLayers(scope) ?? []) {
+    for (const name of layer?.servers?.keys?.() ?? []) {
+      if (typeof name === 'string' && MCP_SERVER_NAME.test(name)) names.add(name);
+    }
+  }
+  return { ...info, scopedServers: [...names].sort() };
+}
+
 // Rebinding a role need not emit tools/change. Refresh even for a direct
 // registration read, without re-entering a provider or a captured step.
 class PolicyTools extends ToolsService {
@@ -53,14 +70,18 @@ class PolicyTools extends ToolsService {
   }
 }
 
-// DSH 0.2 resolves a ToolSet. DSH 0.3 captures a ToolStep from the selected
+// DSH 0.4 exposes the former registered() hook as getRegistration(). Override
+// only the host's actual lookup so older hosts keep their original API.
+const registrationLookup = typeof ToolsService.prototype.getRegistration === 'function' ? 'getRegistration' : 'registered';
+
+// DSH 0.2 resolves a ToolSet. DSH 0.3+ captures a ToolStep from the selected
 // root's getAll(agent). Keep each host's native API and root selection intact.
 const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class extends PolicyTools {
   exposureRoots = new WeakMap();
   exposureUnscoped = {};
   rootProbe = null;
 
-  // DSH 0.3 exempts a scope's own registrations from restrict(). Apply the
+  // DSH 0.3+ exempts a scope's own registrations from restrict(). Apply the
   // local CUA and on-demand MCP decisions before native and PTC roots read registrations.
   visible(scope) {
     if (this.rootProbe && this.rootProbe.scope === scope) return this.rootProbe.candidates;
@@ -71,11 +92,11 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
     return candidates;
   }
 
-  registered(name, scope) {
+  [registrationLookup](name, scope) {
     if (this.rootProbe && this.rootProbe.scope === scope) return this.rootProbe.candidates.get(name);
     if (!this.callingRoot && !this.renderingGuidance) this.beforeResolution(scope);
     if (readAgentState(scope, APPLIED)?.hiddenLocal?.has(name)) return undefined;
-    return super.registered(name, scope);
+    return super[registrationLookup](name, scope);
   }
 
   // DSH renders shared tool guidance from registrations before applying the
@@ -225,7 +246,7 @@ const StepTools = typeof ToolsService.prototype.setRoot === 'function' ? class e
 
 /** Official ToolsService with registration-owned provider metadata and preset catalog reads. */
 class ToolExposureRegistry extends StepTools {
-  // DSH 0.3 owns "registrations" and passes it to native and PTC roots.
+  // DSH 0.3+ owns "registrations" and passes it to native and PTC roots.
   exposureRecords = new Map();
   exposureIncludes = new Map();
   extensionRows = new Map();
@@ -341,7 +362,7 @@ class ToolExposureRegistry extends StepTools {
           catalog: this.projectRecords(kept, true),
           admittedExtra: extra,
           rootRestricted,
-          ...inspectPrompt(optionalService(this.ctx, 'systemPrompt'), key),
+          ...inspectPresetPrompt(this.ctx, key),
         };
       } finally {
         await scope.dispose();

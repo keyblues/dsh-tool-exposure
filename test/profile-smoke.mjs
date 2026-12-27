@@ -68,7 +68,8 @@ export async function runProfileSmoke(installed, options = {}) {
   }
   const cli = JSON.parse(readFileSync(cliManifest, 'utf8'));
   assert.equal(cli.name, '@deepseek-ai/dsh');
-  const cliBin = join(dirname(cliManifest), cli.bin.dsh);
+  const supportsOnDemand = !cli.version.startsWith('0.2.');
+  let cliBin = join(dirname(cliManifest), cli.bin.dsh);
   const taskHome = mkdtempSync(join(tmpdir(), profilePrefix));
   const project = dirname(dirname(fileURLToPath(import.meta.url)));
   const profile = join(taskHome, 'profiles', 'web');
@@ -205,7 +206,8 @@ export function apply(ctx) {
     const reviewPlugins = options.packageSpec ? [] : [
       directMcp('review-archive', 'fixture-archive'),
       directMcp('review-notes', 'review-notes'),
-      ...(cli.version.startsWith('0.3.') ? [{
+      directMcp('review-library', 'review__library'),
+      ...(supportsOnDemand ? [{
         ...directMcp('review-lazy', 'review-lazy'),
         config: { ...transport, serverName: 'review-lazy', failOnStartupError: true, toolLoading: 'on-demand' },
       }] : []),
@@ -236,8 +238,12 @@ export function apply(ctx) {
   });
 }
 `);
-    const { initProfile, readPluginMeta } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-app-boot')).href);
+    const { initProfile, readPluginMeta, evaluatePluginCompatibility } =
+      await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-app-boot')).href);
     const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-fixture-provider'];
+    const sessionSearch = '@deepseek-ai/dsh-experimental-session-search';
+    const testSearch = !options.packageSpec && cli.version.startsWith('0.4.');
+    if (testSearch) bundles.push(sessionSearch);
     const cuaPkg = options.packageSpec ? null : platformCuaPackage(installed);
     const builtInCua = webAppShipsCua(installed);
     const cuaEntries = cuaPkg && !builtInCua ? desktopCuaEntries(installed) : [];
@@ -300,6 +306,16 @@ export function apply(ctx) {
     }
 
     const metadataBase = pathToFileURL(join(profile, 'package.json')).href;
+    if (candidateActive && cli.version.startsWith('0.4.')) {
+      const manifest = JSON.parse(readFileSync(join(profile, 'node_modules', packageName, 'package.json'), 'utf8'));
+      assert.equal(evaluatePluginCompatibility(manifest), undefined, 'the candidate needs no 0.4 compatibility exemption');
+      for (const version of ['0.4.0-alpha.1', '0.4.0-rc.1']) {
+        assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, 'support DSH ' + version);
+      }
+      for (const version of ['0.4.0-alpha.0', '0.5.0-alpha.1']) {
+        assert.ok(evaluatePluginCompatibility(manifest, {}, version), 'exclude untested host range ' + version);
+      }
+    }
     for (const [specifier, title] of [['dsh-tool-exposure', '工具暴露'], ['dsh-tool-exposure/registry', '工具来源记录']]) {
       const metadata = readPluginMeta(specifier, metadataBase);
       assert.equal(metadata?.error, undefined, 'real DSH plugin metadata: ' + specifier);
@@ -327,13 +343,27 @@ export function apply(ctx) {
       console.log('PASS profile: compact inventory reconstructs every role. JSON bytes', Buffer.byteLength(JSON.stringify(inventory)), '->', Buffer.byteLength(JSON.stringify(compact)));
     }
     const standard = inventory.roleTools.standard;
+    if (testSearch) {
+      const search = standard.filter(tool => tool.source === '@plugin/' + sessionSearch);
+      assert.deepEqual(search.map(tool => tool.name).sort(), [
+        'session_event_read', 'session_event_search', 'session_event_trace', 'session_search', 'session_trace',
+      ]);
+      assert.ok(search.every(tool => tool.provider.module === '@deepseek-ai/dsh-tool-session-query'));
+      console.log('PASS profile: all five session history tools share the official session search group');
+    }
     if (!options.packageSpec) {
       const reviewer = inventory.roleTools['review-assistant'];
+      const library = reviewer.filter(tool => tool.source === '@mcp/review__library');
+      assert.deepEqual(library.map(tool => tool.name), ['mcp__review__library__lookup', 'mcp__review__library__status']);
+      assert.ok(!standard.some(tool => tool.provider?.mcpServer === 'review__library'));
+      assert.ok(inventory.roles.find(role => role.id === 'review-assistant').scopedServers.includes('review__library'));
+      assert.ok(!inventory.roles.find(role => role.id === 'standard').scopedServers?.includes('review__library'));
+      console.log('PASS profile: underscores in a preset server name preserve role isolation');
       for (const server of ['fixture-archive', 'review-notes']) {
         const matches = reviewer.filter(tool => tool.name.startsWith(`mcp__${server}__`));
         assert.deepEqual(matches.map(tool => tool.source), [`@mcp/${server}`, `@mcp/${server}`]);
       }
-      if (cli.version.startsWith('0.3.')) {
+      if (supportsOnDemand) {
         const lazy = reviewer.filter(tool => tool.source === '@mcp/review-lazy');
         assert.deepEqual(lazy.map(tool => tool.name), ['mcp__review-lazy__load_tools']);
         assert.deepEqual(lazy[0].deferredTools, ['mcp__review-lazy__lookup', 'mcp__review-lazy__status']);
@@ -408,6 +438,7 @@ export function apply(ctx) {
     assert.deepEqual(effective.hidden, []);
     assert.equal(effective.visible.length, standard.length);
     const chatRole = inventory.roles.find(role => role.id === 'chat');
+    if (candidateActive && cli.version.startsWith('0.4.')) assert.equal(chatRole?.rootRestricted, true);
     if (candidateActive && chatRole?.rootRestricted) {
       assert.deepEqual(inventory.roleTools.chat.map(tool => tool.name), ['web_fetch', 'web_search']);
       assert.equal(chatRole.completePrompt, true);
@@ -496,6 +527,14 @@ export function apply(ctx) {
 
     if (options.upgradeArchive) {
       await stopHost();
+      if (options.upgradeTo) {
+        const targetPath = options.upgradeTo.resolve('@deepseek-ai/dsh/package.json');
+        const target = JSON.parse(readFileSync(targetPath, 'utf8'));
+        assert.match(cli.version, /^0\.3\./);
+        assert.match(target.version, /^0\.4\./);
+        cliBin = join(dirname(targetPath), target.bin.dsh);
+        console.log(`Migrating the saved profile from DSH ${cli.version} to ${target.version}`);
+      }
       candidateActive = true;
       const live = await startHost({ hotUpgrade: options.upgradeArchive });
       await verifyInstalledArchive(profile, options.upgradeArchive);
@@ -513,7 +552,13 @@ export function apply(ctx) {
       assert.equal(response.status, 200);
       const effective = await response.json();
       assert.deepEqual(effective.hidden, filtered.hidden);
-      assert.deepEqual(effective.visible, filtered.visible);
+      // A host upgrade can add or remove built-ins. All remaining standard
+      // tools must still be visible except the exact saved exclusions.
+      const expectedVisible = options.upgradeTo
+        ? upgraded.inventory.roleTools.standard.map(tool => tool.name).filter(name => !expectedHidden.includes(name)).sort()
+        : filtered.visible;
+      assert.deepEqual(effective.visible, expectedVisible);
+      assert.ok(effective.visible.includes('mcp__fixture-archive__lookup'));
       assert.deepEqual(effective.servers, expectedPromptVisibility);
       if (expectCua) {
         const upgradedProgram = upgraded.inventory.roleTools.standard.find(tool => tool.name === 'cua_run_code');
@@ -522,6 +567,7 @@ export function apply(ctx) {
         assert.match(upgradedCuaMeta?.icon ?? '', /^data:image\/svg\+xml;base64,/);
       }
       const upgradedChat = upgraded.inventory.roles.find(role => role.id === 'chat');
+      if (options.upgradeTo) assert.equal(upgradedChat?.rootRestricted, true);
       if (upgradedChat?.rootRestricted) {
         assert.deepEqual(upgraded.inventory.roleTools.chat.map(tool => tool.name), ['web_fetch', 'web_search']);
         assert.equal(upgradedChat.completePrompt, true);
