@@ -89,6 +89,8 @@ node test/package-smoke.mjs (Get-ChildItem $sandbox.FullName -Filter '*.tgz').Fu
 
 0.4 的归档测试先全新安装，再在 0.3 上用插件 `1.5.3` 保存角色规则。随后用 0.4 打开同一档案、热安装候选包并重启，核对配置版本、隐藏工具和提示词可见性。宿主升级可能改变内置工具，允许列表按新宿主实际提供的工具核对。未指定 `DSH_UPGRADE_FROM_DIR` 时只测同版本热重装。
 
+复测 `0.4.0-alpha.1` 时，把上面两个当前宿主包的版本改为 `0.4.0-alpha.1`，并在同一条安装命令中加入 `@deepseek-ai/cordis-plugin-timer@1.3.2-alpha.3`。该宿主的热重载服务依赖 `timer`，而计时器包 `1.3.2-alpha.4` 将服务改名为 `std:timer`，导致插件管理器返回 `restart-required` 和 `no-hmr`。此固定版本仅用于 Alpha.1 的测试环境。RC.1 使用宿主自带的依赖。
+
 ### Web 预览
 
 使用下面的命令启动独立 DSH Web 预览。终端会输出本机访问地址和 `stopFile` 路径。预览默认运行 30 分钟，可用 `DSH_PREVIEW_MINUTES` 在 1 到 120 分钟内设置时长，或创建 `stopFile` 提前结束。
