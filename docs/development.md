@@ -69,15 +69,20 @@ DSH 0.3 和 0.4 的清单将官方加载器目录中可识别的工具名放在�
 
 ### 验证 0.4 安装与跨版本升级
 
+`engines.dsh` 和两项 DSH peer 使用相同的 0.4 范围 `>=0.4.0-alpha.1 <0.5.0-0`，已包含 `0.4.0-rc.1`。用宿主的 `evaluatePluginCompatibility` 校验两版都能直接加载，并检查范围外的预发行版仍被拒绝。
+
+0.4 测试档案启用官方会话搜索扩展。核对原生声明与 PTC 绑定时，同时检查独立的 `tool:session-query` 说明。RC.1 的 CUA 技能目录在捕获工具快照前生成，此时按当前根注册表检查可见性。组装系统提示词时再按当轮快照核对 `computer-use:dsh-cua`。
+
 以下 PowerShell 示例使用 Node.js 24.22.3 和 pnpm 12.16.1。在项目根目录运行，两个宿主分别安装在临时目录内。测试只使用临时配置档案和本机模拟模型。0.4 用例还会直接挂载原生和 PTC 注册表，检查实际请求中的工具、SDK 及 MCP 说明。
 
 ```powershell
 $sandbox = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("dsh-check-" + [guid]::NewGuid()))
 $env:DSH_TEST_INSTALL_DIR = Join-Path $sandbox.FullName 'current'
 $env:DSH_UPGRADE_FROM_DIR = Join-Path $sandbox.FullName 'previous'
-npm install --prefix $env:DSH_TEST_INSTALL_DIR --no-save --no-package-lock --ignore-scripts @deepseek-ai/dsh@0.4.0-alpha.1 @deepseek-ai/dsh-host-authentication-desktop@0.4.0-alpha.1
+npm install --prefix $env:DSH_TEST_INSTALL_DIR --no-save --no-package-lock --ignore-scripts @deepseek-ai/dsh@0.4.0-rc.1 @deepseek-ai/dsh-host-authentication-desktop@0.4.0-rc.1
 npm install --prefix $env:DSH_UPGRADE_FROM_DIR --no-save --no-package-lock --ignore-scripts @deepseek-ai/dsh@0.3.0-rc.5
 npm test
+npm run check:pack
 npm pack --pack-destination $sandbox.FullName
 node test/package-smoke.mjs (Get-ChildItem $sandbox.FullName -Filter '*.tgz').FullName
 ```
@@ -110,7 +115,7 @@ README 的功能截图使用独立配置中的示例角色、插件和 MCP 服�
 
 工作流在收到 `release.published` 事件后校验标签、标题、预发布标记和正文。校验失败会阻止本次 npm 发布。GitHub 网页仍能保存不规范的标题，手动编辑已发布的 Release 也不会触发发布。历史正文无需套用新模板。
 
-CI 在 DSH `0.2.2-rc.5`、`0.3.0-rc.1` 至 `0.3.0-rc.5` 和 `0.4.0-alpha.1` 的独立 profile 中验证全新安装和保留规则升级。升级起点见 [package-smoke.mjs](../test/package-smoke.mjs)。测试让运行中的插件管理器移除旧版，在官方工具服务上挂载标准角色，再安装并启用候选归档。先验证热启用结果与规则，再重启宿主核对持久化状态。0.3 和 0.4 集成测试还加载官方桌面认证模块，用随机测试凭据验证保存、回读和清理。
+CI 在 DSH `0.2.2-rc.5`、`0.3.0-rc.1` 至 `0.3.0-rc.5`、`0.4.0-alpha.1` 和 `0.4.0-rc.1` 的独立 profile 中验证全新安装和保留规则升级。升级起点见 [package-smoke.mjs](../test/package-smoke.mjs)。测试让运行中的插件管理器移除旧版，在官方工具服务上挂载标准角色，再安装并启用候选归档。先验证热启用结果与规则，再重启宿主核对持久化状态。0.3 和 0.4 集成测试还加载官方桌面认证模块，用随机测试凭据验证保存、回读和清理。
 
 Cordis 卸载工具服务时，普通查询已无法获取服务，但旧服务仍可能等待会话等依赖释放。此时直接构造 ToolsService 子类会报 `service "tools" has been registered`。注册入口通过非严格查询找到原服务，等待其所有者完成卸载。排查升级时应区分 pnpm 安装结果和插件管理器的 `enable` 结果。
 

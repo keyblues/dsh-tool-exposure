@@ -14,7 +14,7 @@
  *   - resumed run: a new DSH process with the open default adopts that same
  *     closed session and keeps its original tools and prompt policy.
  *   - role runs: verify global and scoped MCP policies and, on 0.4, the
- *     direct native allow list and PTC SDK bindings sent to the model.
+ *     direct native allow list, PTC SDK bindings and session search guidance.
  *
  * Run: node test/prompt-live.mjs
  */
@@ -59,6 +59,9 @@ try {
 }
 const cliManifest = JSON.parse(readFileSync(cliManifestPath, 'utf8'));
 assert.equal(cliManifest.name, '@deepseek-ai/dsh');
+const testSearch = cliManifest.version.startsWith('0.4.');
+const sessionSearch = '@deepseek-ai/dsh-experimental-session-search';
+const historyTool = /\bsession_(?:event_)?(?:search|trace|read)\b/;
 const cliBin = join(dirname(cliManifestPath), cliManifest.bin.dsh);
 const packageName = 'dsh-tool-exposure';
 const taskPrompt = 'Reply with exactly: done';
@@ -129,7 +132,9 @@ writeFileSync(archiveFixture, mcpFixtureSource('fixture-archive', 'Fixture Archi
 
 const { initProfile } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-app-boot')).href);
 mkdirSync(join(profile, 'node_modules'), { recursive: true });
-initProfile(profile, ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless', packageName]);
+initProfile(profile, [
+  '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless', ...(testSearch ? [sessionSearch] : []), packageName,
+]);
 const manifestPath = join(profile, 'package.json');
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
 const pluginVersion = copyPluginToProfile(project, profile);
@@ -208,6 +213,9 @@ export function apply(ctx) {
   const groups = mode === 'allow'
     ? { '@mcp/connector': 'on', '@mcp/role-only': 'on' }
     : { '@mcp/connector': 'off', '@mcp/role-only': 'off' };
+  const tools = {};
+  if (testSearch && !root && mode === 'open') groups['@plugin/' + sessionSearch] = 'off';
+  if (testSearch && mode === 'allow') tools.session_event_read = 'on';
   writeFileSync(file, JSON.stringify([
     { insert: [
       { id: 'fixture-manager', name: '@deepseek-ai/dsh-mcp-manager', config: { servers: { connector: transportFor(docsFixture) } } },
@@ -220,7 +228,7 @@ export function apply(ctx) {
       } },
       { id: 'mount-review', name: 'fixture-mount-role' },
     ] },
-    { id: 'tool-exposure', config: { discovery: true, roles: { 'custom-review': { mode, groups } } } },
+    { id: 'tool-exposure', config: { discovery: true, roles: { 'custom-review': { mode, groups, tools } } } },
   ]));
   return file;
 }
@@ -353,9 +361,17 @@ function assertUpstreamPolicy(request) {
   assert.ok(prompt.includes('Fixture Docs instructions'), 'instructions text present by default');
   assert.ok(tools.has('mcp__fixture__docs__lookup'), 'fixture tools present by default');
   assert.ok(tools.has('list_mcp_resources'), 'shared resource tools present by default');
+  if (testSearch) {
+    assert.ok(tools.has('session_search') && tools.has('session_event_read'));
+    assert.match(prompt, /Use session_search .*session_event_read/);
+  }
   if (cuaEntries.length) {
     assert.ok(tools.has('cua_run_code'), 'CUA program present by default');
     assert.ok(prompt.includes('cua_run_code'), 'CUA guidance present by default');
+    if (cliManifest.version === '0.4.0-rc.1') {
+      assert.ok(prompt.includes('skill({ name: "computer-use" })'), 'RC.1 offers CUA instructions on demand');
+      assert.ok(messagesTextOf(request).includes('computer-use'), 'the referenced CUA skill is in the catalog');
+    }
   }
 }
 
@@ -369,6 +385,10 @@ function assertClosedPolicy(request, expectNoCuaSkill = false) {
   assert.ok(!tools.has('mcp__fixture__docs__status'), 'no hidden-server tools remain');
   assert.ok(!tools.has('cua_run_code'), 'no agent-local CUA program remains');
   assert.ok(!prompt.includes('cua_run_code'), 'no hidden CUA program guidance remains');
+  if (testSearch) {
+    assert.ok(![...tools].some(name => historyTool.test(name)));
+    assert.doesNotMatch(prompt, historyTool);
+  }
   if (expectNoCuaSkill) {
     assert.ok(!messagesTextOf(request).includes('computer-use'), 'no hidden CUA skill remains');
   }
@@ -418,10 +438,16 @@ try {
       }
       assert.equal(prompt.includes('## MCP resource servers'), mode === 'open');
       if (mode === 'open') assert.ok(prompt.includes(JSON.stringify(expected)));
+      if (testSearch) {
+        const search = [...toolNamesOf(request)].filter(name => historyTool.test(name));
+        assert.deepEqual(search, mode === 'allow' ? ['session_event_read'] : []);
+        assert.equal(prompt.includes('session_event_read'), mode === 'allow');
+        assert.doesNotMatch(prompt, /session_(?:event_)?(?:search|trace)\b/);
+      }
       console.log('PASS prompt live: custom preset and official MCP manager in ' + mode + ' mode');
     }
   }
-  if (cliManifest.version.startsWith('0.4.')) {
+  if (testSearch) {
     // 0.4 presets mount their own registry directly. Check the request sent
     // to the model, including bindings advertised only in the PTC SDK.
     const native = roleOverlay('open', {
@@ -432,6 +458,9 @@ try {
     assert.deepEqual([...toolNamesOf(request)], ['mcp__fixture__docs__lookup']);
     assert.match(systemPromptOf(request), /### MCP server: fixture__docs/);
     assert.doesNotMatch(systemPromptOf(request), /### MCP server: (connector|fixture-archive|role-only)|## MCP resource servers/);
+    assert.doesNotMatch(systemPromptOf(request), historyTool);
+    assert.doesNotMatch(systemPromptOf(request), /cua_run_code|computer-use/);
+    if (upstreamHadCuaSkill) assert.ok(!messagesTextOf(request).includes('computer-use'));
 
     const ptc = roleOverlay('allow', { id: 'ptc', name: '@deepseek-ai/dsh-tool-registry-ptc' });
     const { request: program } = await runHeadless('PTC preset SDK', ['--patch', ptc]);
@@ -440,6 +469,8 @@ try {
     assert.ok(sdk.includes('tools.mcp__connector__lookup') && sdk.includes('tools["mcp__role-only__status"]'));
     assert.match(sdk, /### MCP server: role-only/);
     assert.doesNotMatch(sdk, /fixture__docs|fixture-archive|## MCP resource servers/);
+    assert.match(sdk, /tools\.session_event_read/);
+    assert.doesNotMatch(sdk, /session_(?:event_)?(?:search|trace)\b/);
     console.log('PASS prompt live: explicit native and PTC roots respect both preset and role restrictions');
   }
 } finally {

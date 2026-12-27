@@ -9,6 +9,7 @@ export const CUA_BUNDLE = '@deepseek-ai/dsh-cua-bundle';
 const fallbackBundles = new Map([
   ['@deepseek-ai/dsh-tool-terminal', '@deepseek-ai/dsh-experimental-terminal-bundle'],
   ['@deepseek-ai/dsh-terminal-panel', '@deepseek-ai/dsh-experimental-terminal-bundle'],
+  ['@deepseek-ai/dsh-tool-session-query', '@deepseek-ai/dsh-experimental-session-search'],
   ['@deepseek-ai/dsh-tool-ralph', '@deepseek-ai/dsh-experimental-ralph-bundle'],
   ['@deepseek-ai/dsh-cua-windows', CUA_BUNDLE],
   ['@deepseek-ai/dsh-cua-macos', CUA_BUNDLE],

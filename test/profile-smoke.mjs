@@ -241,6 +241,9 @@ export function apply(ctx) {
     const { initProfile, readPluginMeta, evaluatePluginCompatibility } =
       await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-app-boot')).href);
     const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-fixture-provider'];
+    const sessionSearch = '@deepseek-ai/dsh-experimental-session-search';
+    const testSearch = !options.packageSpec && cli.version.startsWith('0.4.');
+    if (testSearch) bundles.push(sessionSearch);
     const cuaPkg = options.packageSpec ? null : platformCuaPackage(installed);
     const builtInCua = webAppShipsCua(installed);
     const cuaEntries = cuaPkg && !builtInCua ? desktopCuaEntries(installed) : [];
@@ -306,6 +309,9 @@ export function apply(ctx) {
     if (candidateActive && cli.version.startsWith('0.4.')) {
       const manifest = JSON.parse(readFileSync(join(profile, 'node_modules', packageName, 'package.json'), 'utf8'));
       assert.equal(evaluatePluginCompatibility(manifest), undefined, 'the candidate needs no 0.4 compatibility exemption');
+      for (const version of ['0.4.0-alpha.1', '0.4.0-rc.1']) {
+        assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, 'support DSH ' + version);
+      }
       for (const version of ['0.4.0-alpha.0', '0.5.0-alpha.1']) {
         assert.ok(evaluatePluginCompatibility(manifest, {}, version), 'exclude untested host range ' + version);
       }
@@ -337,6 +343,14 @@ export function apply(ctx) {
       console.log('PASS profile: compact inventory reconstructs every role. JSON bytes', Buffer.byteLength(JSON.stringify(inventory)), '->', Buffer.byteLength(JSON.stringify(compact)));
     }
     const standard = inventory.roleTools.standard;
+    if (testSearch) {
+      const search = standard.filter(tool => tool.source === '@plugin/' + sessionSearch);
+      assert.deepEqual(search.map(tool => tool.name).sort(), [
+        'session_event_read', 'session_event_search', 'session_event_trace', 'session_search', 'session_trace',
+      ]);
+      assert.ok(search.every(tool => tool.provider.module === '@deepseek-ai/dsh-tool-session-query'));
+      console.log('PASS profile: all five session history tools share the official session search group');
+    }
     if (!options.packageSpec) {
       const reviewer = inventory.roleTools['review-assistant'];
       const library = reviewer.filter(tool => tool.source === '@mcp/review__library');

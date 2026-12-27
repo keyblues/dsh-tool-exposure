@@ -208,6 +208,13 @@ try {
         Host.applyAgentPolicy(root, chat, exception, { force: true });
         assert.deepEqual((await schemaNames(chat)).sort(), ['cua_run_code', 'keep_local']);
         assert.ok(tools.get('cua_run_code', chat));
+        assert.equal(Host.shouldHideCuaForScope(root, chat), false);
+        const unsetRoot = chat.ctx.tools.setRoot({ include: () => () => {}, get: () => undefined, getAll: () => [] });
+        try {
+          assert.equal(Host.shouldHideCuaForScope(root, chat), true, 'a native root can also hide the CUA skill');
+        } finally {
+          await unsetRoot();
+        }
       } finally {
         await removeProgram();
         await local.dispose();
@@ -230,6 +237,7 @@ try {
         if (tools.getRegistration) assert.equal(tools.getRegistration('cua', ptcAgent), undefined);
         Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig({}), { force: true });
         assert.ok(ptc.bindings(ptcAgent, capture()).some(tool => tool.name === 'cua'));
+        assert.equal(Host.shouldHideCuaForScope(root, ptcAgent), false, 'PTC CUA bindings retain their skill');
         if (tools.getRegistration) {
           assert.equal(tools.getRegistration('cua', ptcAgent)?.name, 'cua');
           assert.equal(tools.get('cua', ptcAgent), undefined, 'PTC bindings are not direct calls');
@@ -604,14 +612,18 @@ try {
           serverSection('old-preset', 'Old instructions', service);
           service.section({ name: 'mcp:old-preset:tools', order: promptOrder, text: 'Old loader' });
           service.section({ name: 'old-preset', order: promptOrder, text: 'Use mcp__old-preset__* tools.' });
+          service.section({ name: 'tool:session-query', order: promptOrder, text: 'Use session_search.' });
+          oldPreset.ctx.tools.register(definition('session_search'));
           service.section({ name: 'untouched', order: promptOrder, text: 'Other plugin' });
           await commit();
           assert.ok(active().includes('mcp:old-preset:tools'));
+          assert.ok(session.state.sections.some(s => s.name === 'tool:session-query'));
           link.rebind({});
           session = { ...session, state: structuredClone(session.state) };
           const removed = await commit();
           assert.deepEqual(active(), expected, 'detached preset must not leave committed MCP sections behind');
           assert.ok(!session.state.sections.some(s => s.name === 'old-preset'));
+          assert.ok(!session.state.sections.some(s => s.name === 'tool:session-query'));
           assert.ok(session.state.sections.some(s => s.name === 'untouched'));
           assert.ok(!JSON.stringify(removed).includes('Old instructions'));
           assert.deepEqual(await commit(), []);

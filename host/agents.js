@@ -241,7 +241,8 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   }
   setAgentState(agent, APPLIED, { signature, roleId, dispose, registry, revision, stamp, scopeChain, config: snapshot.config, hiddenLocal });
   // With agentPreset: false CUA registers the raw tool globally.
-  policy.hideCuaPrompt = policy.hidden.has(localCua ?? 'cua');
+  policy.cuaTool = localCua ?? 'cua';
+  policy.hideCuaPrompt = policy.hidden.has(policy.cuaTool);
   setAgentState(agent, POLICY_VIEW, policy);
   if (force) {
     setAgentState(agent, POLICY_SNAPSHOT, snapshot);
@@ -354,7 +355,16 @@ function shouldHideCuaForScope(ctx, scope) {
   const chain = tools?.scopeChainOf?.(scope) ?? (scope.ctx ? tools?.agentToolScopeChain?.(scope) : undefined) ?? [scope];
   for (const layer of chain) {
     const view = readAgentState(layer, POLICY_VIEW);
-    if (view !== undefined) return view.hideCuaPrompt === true;
+    if (view === undefined) continue;
+    if (view.hideCuaPrompt) return true;
+    // The skill catalog is built before ToolStep.capture(). A native root
+    // can exclude CUA independently of the role. PTC exposes it as a binding.
+    const root = tools?.selectExposureRoot?.(layer)?.registry;
+    if (!root || !view.visible.has(view.cuaTool)) return false;
+    if (typeof root.bindings === 'function') {
+      return !root.bindings(layer).some(tool => tool.name === view.cuaTool);
+    }
+    return !tools.get(view.cuaTool, layer);
   }
   return false;
 }

@@ -17,6 +17,18 @@ function sectionServer(name, text) {
 }
 /** 名单 section 中点名的三个共享资源工具（官方包注册，工具级可隐藏）。 */
 const RESOURCE_TOOLS = ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'];
+const CUA_SECTION = 'computer-use:dsh-cua';
+const SESSION_QUERY_SECTION = 'tool:session-query';
+
+// The session search bundle publishes a standalone section, independently
+// of its tool registrations. Keep the original text on unrestricted steps.
+function sessionQueryText(text, view, admittedTools) {
+  if (typeof text !== 'string') return text;
+  const names = new Set(text.match(/\bsession_(?:search|trace|event_(?:search|trace|read))\b/g));
+  const visible = [...names].filter(name => toolVisibleInView(view, name) && (admittedTools?.has(name) ?? true));
+  if (visible.length === names.size) return text;
+  return visible.length ? 'Available session history tools in this workspace: ' + visible.join(', ') + '.' : null;
+}
 
 /** 复刻 dsh-mcp-resources 的名单文本；全部可见时与上游逐字节一致。 */
 function resourceSectionText(toolNames, serverNames) {
@@ -157,7 +169,8 @@ export function admittedToolNames(context) {
   if (names.has('run_code')) {
     const tools = step.agent.ctx.tools;
     const root = tools.selectBaseRoot?.(step.agent);
-    const bindings = root?.bindings?.(step.agent, step) ?? tools.registrations.getAll(step.agent);
+    // A native tool named run_code does not admit the rest of the registry.
+    const bindings = root?.bindings?.(step.agent, step) ?? [];
     for (const tool of bindings) names.add(tool.name);
   }
   stepNames.set(step, names);
@@ -191,14 +204,10 @@ function filterMcpPresentation(assembly, view, context, origins, incremental = f
       continue;
     }
     const name = typeof section.name === 'string' ? section.name : '';
-    if (name === 'computer-use:dsh-cua' && view.hideCuaPrompt) {
-      hide(section);
-      continue;
-    }
     const isResource = name === RESOURCE_SECTION
       || (typeof section.text === 'string' && section.text.startsWith(RESOURCE_SECTION_HEADING));
     const server = isResource ? null : sectionServer(name, section.text);
-    if (admittedTools === undefined && (isResource || server !== null)) {
+    if (admittedTools === undefined && (isResource || server !== null || name === SESSION_QUERY_SECTION || name === CUA_SECTION)) {
       // The step's tool set includes other DSH restrictions and conditional activation, including in PTC mode.
       try {
         admittedTools = admittedToolNames(context);
@@ -208,8 +217,14 @@ function filterMcpPresentation(assembly, view, context, origins, incremental = f
         admittedTools = null;
       }
     }
-    if (isResource) {
-      const text = rebuildResourceSection(section.text, view, admittedTools);
+    if (name === CUA_SECTION && (view.hideCuaPrompt
+      || (admittedTools && !admittedTools.has('cua') && !admittedTools.has('cua_run_code')))) {
+      hide(section);
+      continue;
+    }
+    if (isResource || name === SESSION_QUERY_SECTION) {
+      const text = isResource ? rebuildResourceSection(section.text, view, admittedTools)
+        : sessionQueryText(section.text, view, admittedTools);
       if (text === section.text) {
         sections.push(section);
         continue;
@@ -245,12 +260,13 @@ function filterMcpPresentation(assembly, view, context, origins, incremental = f
   }
   // A detached preset can stay installed. Its sections have no disposal
   // event, and a restored session may have no record of their owner at all.
-  // Retire only known MCP contributions missing from the current assembly.
+  // Retire only known contributions missing from the current assembly.
   if (incremental && committed?.length) {
     const present = new Set(sections.map(section => section?.name));
     for (const section of committed) {
       const { name, text } = section;
-      if (!present.has(name) && (name === RESOURCE_SECTION || sectionServer(name, text) !== null)) hide(section);
+      if (!present.has(name) && (name === RESOURCE_SECTION || name === CUA_SECTION
+        || name === SESSION_QUERY_SECTION || sectionServer(name, text) !== null)) hide(section);
     }
   }
   return changed ? { ...assembly, sections } : assembly;
@@ -283,14 +299,14 @@ function bindCuaSkillFilter(ctx, shouldHideCua) {
     const prevGet = target.get;
     const wrappedSnapshot = async function snapshot(options) {
       const result = await prevSnapshot.call(this, options);
-      if (!active || !shouldHideCua(options?.scope) || !Array.isArray(result?.skills)) return result;
-      const skills = result.skills.filter((skill) => !isCuaRuntimeSkill(skill));
-      return skills.length === result.skills.length ? result : { ...result, skills };
+      if (!active || !Array.isArray(result?.skills) || !result.skills.some(isCuaRuntimeSkill)
+        || !shouldHideCua(options?.scope)) return result;
+      return { ...result, skills: result.skills.filter((skill) => !isCuaRuntimeSkill(skill)) };
     };
     const wrappedGet = async function get(name, options) {
       if (!active || name !== 'computer-use') return prevGet.call(this, name, options);
       const result = await prevGet.call(this, name, options);
-      if (!result || !shouldHideCua(options?.scope) || !isCuaRuntimeSkill(result)) return result;
+      if (!isCuaRuntimeSkill(result) || !shouldHideCua(options?.scope)) return result;
       return undefined;
     };
     try {
