@@ -98,12 +98,18 @@ DSH 0.3 和 0.4 会为同一会话增量更新系统提示词。当本轮规则�
 
 插件停用生效后，已加载会话和子代理上的限制会自动解除。卸载后重启 DSH，使宿主工具服务重新加载。
 
-### 试用 DSH 0.4
+### 升级到 DSH 0.4
 
-在 `0.4.0-rc.1` 或 `0.4.0-alpha.1` 上，先备份上面列出的文件，等任务结束后退出对应的 DSH。使用本分支的归档，或在源码根目录运行 `npm run check:pack` 和 `npm pack` 生成归档。在归档所在目录用 PowerShell 执行以下命令。Web 使用目标版本的 CLI，桌面端使用该版本自带的 CLI 并把 `web` 换成 `desktop`。
+在 `0.4.0-rc.1` 或 `0.4.0-alpha.1` 上，先备份上面列出的文件，等任务结束后退出对应的 DSH。Web 使用目标版本的 CLI，桌面端使用该版本自带的 CLI 并把 `web` 换成 `desktop`。
+
+```sh
+dsh plugin --profile web add dsh-tool-exposure@1.6.0
+```
+
+如果已有本地归档，也可以在归档所在目录用 PowerShell 安装。
 
 ```powershell
-$archive = (Resolve-Path .\dsh-tool-exposure-1.6.0-alpha.0.tgz).Path
+$archive = (Resolve-Path .\dsh-tool-exposure-1.6.0.tgz).Path
 dsh plugin --profile web add $archive --ignore-scripts
 ```
 
