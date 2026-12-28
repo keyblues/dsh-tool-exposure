@@ -1,5 +1,5 @@
 import { ROW_ID, httpError, optionalService } from './services.js';
-import { saveDraft, configTarget } from './config.js';
+import { saveDraft, resetConfig, configTarget } from './config.js';
 import { buildInventory, buildEffective } from './catalog.js';
 import { liftAllRestrictions, describeAgents, forceApply } from './agents.js';
 
@@ -168,9 +168,9 @@ function createRouteHandler(ctx, config) {
         sendJson(res, 200, { ok: results.every((result) => result.ok), results });
         return;
       }
-      if (req.method === 'POST' && sub === '/save') {
+      if (req.method === 'POST' && (sub === '/save' || sub === '/reset-config')) {
         const draft = await readJsonBody(req);
-        const result = await saveDraft(ctx, draft);
+        const result = sub === '/reset-config' ? await resetConfig(ctx, draft?.configVersion) : await saveDraft(ctx, draft);
         sendJson(res, result.status, result.body);
         return;
       }

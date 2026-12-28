@@ -189,6 +189,7 @@ check('contract parity: route prefix / guard / source-id pattern / match limits'
   ok(prefix !== null && guard !== null, 'host constants found');
   ok(clientSource.includes(`'${prefix[1]}/inventory'`), 'client inventory route');
   ok(clientSource.includes(`'${prefix[1]}/save'`), 'client save route');
+  ok(clientSource.includes(`'${prefix[1]}/reset-config'`), 'client config reset route');
   ok(clientSource.includes(`'${prefix[1]}/reset'`), 'client reset route');
   ok(clientSource.includes(guard[1]), 'client guard header');
   const sourceId = '/^[a-z][a-z0-9-]{0,31}$/';

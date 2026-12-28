@@ -22,7 +22,8 @@ function responseCookies(response) {
 }
 
 async function verifyRouteAuthentication({ origin, launchUrl, headers }) {
-  for (const [method, path] of [['GET', '/inventory'], ['POST', '/save'], ['POST', '/reset'], ['POST', '/debug/apply']]) {
+  const writes = ['/save', '/reset-config', '/reset', '/debug/apply'];
+  for (const [method, path] of [['GET', '/inventory'], ...writes.map(path => ['POST', path])]) {
     const response = await fetch(`${origin}${routePath}${path}`, { method, headers: guardHeaders });
     assert.equal(response.status, 401, `${method} ${path} requires DSH authentication`);
   }
@@ -39,7 +40,7 @@ async function verifyRouteAuthentication({ origin, launchUrl, headers }) {
   const api = await fetch(`${origin}${routePath}/ping`, { headers: { ...guardHeaders, cookie } });
   assert.equal(api.status, 200, 'authenticated API peers can read diagnostics');
   assert.equal((await api.json()).editable, false);
-  for (const path of ['/save', '/reset', '/debug/apply']) {
+  for (const path of writes) {
     for (const credential of [cookie, cookie + '; dsh-desktop-session=' + 'A'.repeat(43)]) {
       const response = await fetch(`${origin}${routePath}${path}`, { method: 'POST', headers: { ...guardHeaders, cookie: credential } });
       assert.equal(response.status, 403, `API clients cannot call ${path}: ${await response.text()}`);
@@ -465,6 +466,41 @@ export function apply(ctx) {
     assert.equal(inventory.editable, true);
     assert.match(inventory.configVersion, /^[a-f0-9]{64}$/);
     const originalDraft = { sources: {}, discovery: true, unlisted: 'open', roles: {} };
+    const legacyGroups = {
+      icp: { label: 'ICP 备案', match: ['icp_*'] },
+      hdc: { label: '鸿蒙设备与 DevEco', match: ['hdc_*'] },
+    };
+    const legacyRole = { mode: 'allow', groups: { icp: 'on' } };
+    const verifyRetainedRules = (stale) => {
+      assert.deepEqual(stale.diagnostics, []);
+      assert.deepEqual(stale.sources.map(group => [group.id, group.toolCount]), [['icp', 0], ['hdc', 0]]);
+      assert.deepEqual(stale.orphanRoles['asset-expert'].groups, legacyRole.groups);
+    };
+    if (!options.upgradeArchive) {
+      const legacy = await save({
+        configVersion: inventory.configVersion, unlisted: 'closed', sources: legacyGroups,
+        roles: { 'asset-expert': legacyRole, standard: { tools: { read: 'off' } } },
+      });
+      assert.equal(legacy.body.saved, true);
+      const scan = async () => (await fetch(`${origin}${routePath}/inventory`, { headers })).json();
+      const stale = await scan();
+      assert.equal(stale.discovery, false);
+      verifyRetainedRules(stale);
+      assert.equal(stale.configVersion, legacy.body.configVersion);
+      const response = await fetch(`${origin}${routePath}/reset-config`, {
+        method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ configVersion: stale.configVersion }),
+      });
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).configVersion, inventory.configVersion);
+      const clean = await scan();
+      assert.equal(clean.configVersion, inventory.configVersion);
+      assert.deepEqual(clean.diagnostics, []);
+      assert.deepEqual(clean.sources, []);
+      assert.deepEqual(clean.orphanRoles, {});
+      assert.ok(clean.roles.every(role => !role.configured));
+      console.log('PASS profile: inactive groups and presets are kept silently until an explicit configuration reset');
+    }
     if (desktopAuth) {
       const desktop = { ...guardHeaders, cookie: 'dsh-desktop-session=' + env.FIXTURE_DESKTOP_SECRET, origin };
       const scan = async () => (await fetch(`${origin}${routePath}/inventory`, { headers: desktop })).json();
@@ -509,6 +545,10 @@ export function apply(ctx) {
     console.log('PASS profile: a rescan provides the revision needed to save again');
 
     const cuaGroup = '@plugin/@deepseek-ai/dsh-cua-bundle';
+    if (options.upgradeTo) {
+      drafts[0].sources = legacyGroups;
+      drafts[0].roles['asset-expert'] = legacyRole;
+    }
     if (options.upgradeArchive && coreGroup === '@official/core') {
       drafts[0].roles.standard.groups[cuaGroup] = 'off';
     }
@@ -547,6 +587,7 @@ export function apply(ctx) {
       await verifyRouteAuthentication(upgraded);
       assert.deepEqual(upgraded.inventory.mcpServers, expectedMcpServers);
       assert.equal(upgraded.inventory.configVersion, mcpSave.body.configVersion);
+      if (options.upgradeTo) verifyRetainedRules(upgraded.inventory);
       assert.deepEqual(upgraded.inventory.roles.find(role => role.id === 'standard').groups, drafts[0].roles.standard.groups);
       const response = await fetch(`${upgraded.origin}${routePath}/effective?role=standard`, { headers: upgraded.headers });
       assert.equal(response.status, 200);

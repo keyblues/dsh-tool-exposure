@@ -58,13 +58,14 @@ function toolCatalogOf(tools, agent = null, captured) {
 }
 
 /**
- * 发现配置过的 MCP 服务器名单（包含没有任何工具、只提供 instructions/资源的服务器）。
+ * 发现启用的 MCP 服务器（包含没有任何工具、只提供 instructions/资源的服务器）。
+ * 显式停用的配置只用于保护原规则。同名的实际注册或启用配置优先。
  *
  * 来源：mcpManager.list()（Settings 管理的服务器）、configEditor 里的直接
  * dsh-mcp-client 配置行、以及工具目录 provider.mcpServer。三处都只是内存读取；
  * 任一来源失败只降级（少发现几个组），不影响策略本身。
  */
-function discoverMcpServers(ctx, catalogs = [], failures = []) {
+function discoverMcpServers(ctx, catalogs = [], failures = [], disabled = new Set()) {
   const names = new Set();
   for (const catalog of catalogs) {
     if (!Array.isArray(catalog)) continue;
@@ -76,10 +77,13 @@ function discoverMcpServers(ctx, catalogs = [], failures = []) {
   const manager = optionalService(ctx, 'mcpManager');
   if (manager && typeof manager.list === 'function') {
     try {
-      for (const row of manager.list() || []) {
+      const rows = manager.list();
+      if (!Array.isArray(rows)) throw new TypeError('Unexpected MCP server list');
+      for (const row of rows) {
         // The manager retains disconnected instances even after Settings
         // removes their configuration. Live registrations are collected above.
-        if (isObject(row) && row.configured !== false && typeof row.name === 'string' && MCP_SERVER_NAME.test(row.name)) names.add(row.name);
+        if (!isObject(row) || row.configured === false || typeof row.name !== 'string' || !MCP_SERVER_NAME.test(row.name)) continue;
+        (row.status?.state === 'disabled' ? disabled : names).add(row.name);
       }
     } catch (error) {
       failures.push(error);
@@ -89,18 +93,21 @@ function discoverMcpServers(ctx, catalogs = [], failures = []) {
   const editor = optionalService(ctx, 'configEditor');
   if (editor && typeof editor.entries === 'function') {
     try {
-      for (const entry of editor.entries() || []) {
+      const entries = editor.entries();
+      if (!Array.isArray(entries)) throw new TypeError('Unexpected configuration entries');
+      for (const entry of entries) {
         const options = entry && typeof entry === 'object' ? entry.options : undefined;
-        if (options?.disabled || (options?.name !== '@deepseek-ai/dsh-mcp-client'
-          && options?.name !== '@deepseek-ai/dsh-mcp-manager/server')) continue;
+        if (options?.name !== '@deepseek-ai/dsh-mcp-client'
+          && options?.name !== '@deepseek-ai/dsh-mcp-manager/server') continue;
         const server = options?.config?.serverName;
-        if (typeof server === 'string' && MCP_SERVER_NAME.test(server)) names.add(server);
+        if (typeof server === 'string' && MCP_SERVER_NAME.test(server)) (options.disabled ? disabled : names).add(server);
       }
     } catch (error) {
       failures.push(error);
       console.warn(`${TAG} configEditor.entries() failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+  for (const name of names) disabled.delete(name);
   return [...names].sort();
 }
 
@@ -269,7 +276,8 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   const failures = [];
   // Each role's own tools create their MCP groups automatically. Feeding a
   // union to every role would also create phantom zero-tool groups elsewhere.
-  const serverNames = discoverMcpServers(ctx, [global], failures);
+  const disabledServers = new Set();
+  const serverNames = discoverMcpServers(ctx, [global], failures, disabledServers);
   if (failures.length) {
     for (const role of roles) role.catalogComplete = false;
     diagnostics.push({ level: 'warn', text: 'MCP 名单读取不完整，已暂停未匹配规则清理。' });
@@ -304,6 +312,8 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   }
   const roleIds = new Set(roles.map((role) => role.id));
 
+  // A valid pattern can be idle while its provider is absent. Report only
+  // configuration errors here, and retain the group for the next scan.
   for (const group of globalIndex.groups) {
     if (group.automatic) continue;
     if (!SOURCE_ID_PATTERN.test(group.id)) {
@@ -314,16 +324,6 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
         level: 'warn',
         text: `工具组「${group.label}」(${group.id}) 的 match 为空，不会匹配任何工具（策略可能比预期更宽）`,
       });
-    } else if ((groupMatches.get(group.id)?.size || 0) === 0 && !group.match.includes('*')) {
-      diagnostics.push({ level: 'warn', text: `工具组「${group.label}」(${group.id}) 当前没有匹配到任何已注册工具` });
-    }
-  }
-  for (const roleId of Object.keys(config.roles)) {
-    if (roleIds.has(roleId)) continue;
-    if (!isValidRoleId(roleId)) {
-      diagnostics.push({ level: 'warn', text: `角色 id 不合法：${roleId}（保存会保留原配置，请修正 cordis.patch.yml）` });
-    } else {
-      diagnostics.push({ level: 'warn', text: `配置里的角色「${roleId}」当前没有对应的 agent preset（配置保留，不影响运行）` });
     }
   }
   // An absent provider may just be offline. The page reconciles overrides
@@ -383,9 +383,18 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   // 非法 role id（手改配置才会出现）不回传：否则 normalizeDraft 会拒绝整次保存，
   // 让页面无法保存任何修改；这类条目只保留在磁盘配置里并给一条诊断。
   const orphanRoles = {};
+  const installedGroups = new Set();
   for (const [roleId, role] of Object.entries(config.roles)) {
+    // Only report installed packages already referenced by this config.
+    // A disabled bundle need not contribute anything to the tool catalog.
+    for (const id of Object.keys(role.groups)) {
+      if (id.startsWith('@plugin/') && tools.exposureBundleNames?.has(id.slice(8))) installedGroups.add(id);
+    }
     if (roleIds.has(roleId)) continue;
-    if (!isValidRoleId(roleId)) continue;
+    if (!isValidRoleId(roleId)) {
+      diagnostics.push({ level: 'warn', text: `角色 id 不合法：${roleId}（保存会保留原配置，请修正 cordis.patch.yml）` });
+      continue;
+    }
     orphanRoles[roleId] = { mode: role.mode, groups: { ...role.groups }, tools: { ...role.tools } };
   }
 
@@ -399,6 +408,8 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
       name,
       toolCount: groupMatches.get(`@mcp/${name}`)?.size ?? 0,
     })),
+    ...(disabledServers.size ? { disabledMcpServers: [...disabledServers].sort() } : {}),
+    ...(installedGroups.size ? { installedPluginGroups: [...installedGroups].sort() } : {}),
     sources: globalIndex.groups.filter((group) => !group.automatic).map((group) => ({
       id: group.id,
       label: group.label,

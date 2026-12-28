@@ -124,22 +124,31 @@ function configTarget(ctx) {
   return { reason: 'missing_entry', hint: `找不到本插件在 profile 中的配置行（id: ${ROW_ID}），请检查插件是否已启用并重新扫描。` };
 }
 
-/** 把矩阵草稿写回本插件在 profile 中的配置行。 */
 async function saveDraft(ctx, draft) {
   const { errors, config } = normalizeDraft(draft);
   if (errors.length > 0) return { status: 400, body: { ok: false, error: errors.join('；') } };
-  const expectedVersion = draft.configVersion;
-  if (expectedVersion !== undefined && (typeof expectedVersion !== 'string' || !/^[a-f0-9]{64}$/.test(expectedVersion))) {
+  return writeConfig(ctx, config, draft.configVersion);
+}
+
+function resetConfig(ctx, expectedVersion) {
+  return writeConfig(ctx, normalizeConfig({}), expectedVersion, { reset: true });
+}
+
+async function writeConfig(ctx, config, expectedVersion, { reset = false } = {}) {
+  // Only legacy /save clients can omit the version.
+  if ((reset || expectedVersion !== undefined) && (typeof expectedVersion !== 'string' || !/^[a-f0-9]{64}$/.test(expectedVersion))) {
     return { status: 400, body: { ok: false, error: 'Invalid configVersion' } };
   }
   const { editor, entry, hint, reason } = configTarget(ctx);
   if (!entry) return { status: 200, body: { ok: false, error: hint, code: reason } };
   let savedVersion;
   await editor.edit(entry, (current) => {
-    // The UI cannot represent malformed legacy preset ids. Keep them on disk.
+    // Preserve unrepresentable legacy ids on ordinary saves only.
     const base = normalizeConfig(current);
-    for (const [id, role] of Object.entries(base.roles)) {
-      if (!isValidRoleId(id)) config.roles[id] = role;
+    if (!reset) {
+      for (const [id, role] of Object.entries(base.roles)) {
+        if (!isValidRoleId(id)) config.roles[id] = role;
+      }
     }
     savedVersion = configVersion(config);
     // The editor reads the current value under its write lock, including changes
@@ -157,4 +166,4 @@ async function saveDraft(ctx, draft) {
   return { status: 200, body: { ok: true, saved: true, appliedTo: 'new-sessions', configVersion: savedVersion } };
 }
 
-export { normalizeConfig, normalizeDraft, normalizeMatchList, isValidRoleId, configVersion, configTarget, saveDraft };
+export { normalizeConfig, normalizeDraft, normalizeMatchList, isValidRoleId, configVersion, configTarget, saveDraft, resetConfig };

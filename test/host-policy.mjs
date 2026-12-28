@@ -794,7 +794,7 @@ check('buildInventory: roles, orphanRoles, diagnostics, managed/ungrouped', () =
   eq(inventory.orphanRoles.ghost.groups, { device: 'off' }, 'ghost groups');
   eq(inventory.orphanRoles.ghost.tools, { dead_tool: 'on' }, 'ghost tools');
   ok(inventory.orphanRoles['bad\u0007id'] === undefined, 'invalid orphan id must not round-trip');
-  ok(inventory.diagnostics.some((item) => item.text.includes('ghost')), 'orphan diagnostic');
+  ok(!inventory.diagnostics.some((item) => item.text.includes('ghost')), 'absent preset is not a configuration problem');
   ok(
     inventory.diagnostics.some((item) => item.text.includes('bad') && item.text.includes('保留')),
     'invalid orphan diagnostic explains preservation',
@@ -804,6 +804,30 @@ check('buildInventory: roles, orphanRoles, diagnostics, managed/ungrouped', () =
   eq(inventory.ungrouped, ['read'], 'ungrouped');
   eq(inventory.editable, true, 'editable');
   eq(inventory.tools.find((tool) => tool.name === 'fofa_search').source, 'fofa', 'tool source');
+});
+
+const dormantPolicy = T.normalizeConfig({
+  sources: { device: { match: ['hdc_*'] }, invalid: { match: [] } },
+  roles: { restored: { mode: 'allow', groups: { device: 'on' }, tools: { hdc_write: 'off' } } },
+});
+const dormantCtx = {
+  tools: { schemas: () => [] },
+  get(name) { if (name === 'agentPresets') return { list: () => [] }; },
+};
+const absent = await T.buildInventory(dormantCtx, dormantPolicy);
+const returned = await T.buildInventory({
+  tools: { schemas: () => [{ name: 'hdc_read' }, { name: 'hdc_write' }] },
+  get(name) { if (name === 'agentPresets') return { list: () => [{ id: 'restored' }] }; },
+}, dormantPolicy);
+check('buildInventory: absent presets and unmatched patterns stay quiet and resume without rewriting rules', () => {
+  eq(absent.diagnostics.length, 1, 'only the malformed rule needs attention');
+  ok(absent.diagnostics[0].text.includes('match 为空'), 'empty match remains actionable');
+  eq(absent.sources[0].toolCount, 0, 'unmatched group retained');
+  eq(absent.orphanRoles.restored, dormantPolicy.roles.restored, 'missing preset retained');
+  eq(returned.configVersion, absent.configVersion, 'same saved configuration');
+  eq(returned.sources[0].toolCount, 2, 'group matches again');
+  eq(returned.orphanRoles, {}, 'role returned');
+  eq([returned.roles[0].configured, returned.roles[0].visible, returned.roles[0].hidden], [true, 1, 1], 'group and exception restored');
 });
 
 /* --------------------- async regression checks (audit) ------------------ */
@@ -1116,6 +1140,40 @@ check('route: a stale window cannot replace a newer save under the editor lock',
   eq(repeatedSave.payload.configVersion, firstSave.payload.configVersion, 'replaying the same save is safe');
 });
 
+// An ordinary save cannot represent a malformed legacy role. Only an explicit
+// reset may remove it along with valid rules and presets that are now absent.
+currentConfig = T.normalizeConfig({
+  ...currentConfig, roles: { ...currentConfig.roles, 'bad\u0007id': { mode: 'allow' } },
+});
+const beforeReset = await saveFromWindow({ ...JSON.parse(validBody), configVersion: T.configVersion(currentConfig) });
+const resetFromWindow = (configVersion, headers = guard) => callRoute(editingHandler, fakeRequest(
+  'POST', `${T.ROUTE_PREFIX}/reset-config`, headers, JSON.stringify({ configVersion }),
+));
+const resetVersion = beforeReset.payload.configVersion;
+const unauthorizedReset = await resetFromWindow(resetVersion, { ...guard, cookie: 'fixture=api' });
+const unversionedReset = await resetFromWindow();
+const invalidReset = await resetFromWindow('bad');
+const staleReset = await resetFromWindow(olderDraft.configVersion);
+check('route: config reset requires an interactive owner and the current revision', () => {
+  eq(unauthorizedReset.status, 403, 'read-only peer');
+  eq(unversionedReset.status, 400, 'missing revision');
+  eq(invalidReset.status, 400, 'invalid revision');
+  eq(staleReset.status, 409, 'stale reset');
+  eq(staleReset.payload.code, 'config_conflict', 'conflict response');
+  eq(currentConfig.roles['bad\u0007id'].mode, 'allow', 'ordinary save retained legacy role');
+  eq(T.configVersion(currentConfig), resetVersion, 'no reset was applied');
+});
+const configReset = await resetFromWindow(resetVersion);
+const repeatedReset = await resetFromWindow(resetVersion);
+check('route: config reset restores installation defaults including clearing malformed legacy roles', () => {
+  eq(configReset.status, 200, 'reset status');
+  eq(configReset.payload.saved, true, 'reset saved');
+  eq(configReset.payload.appliedTo, 'new-sessions', 'existing sessions retain their policy');
+  eq(currentConfig, { discovery: true, unlisted: 'open', sources: {}, roles: {} }, 'installation defaults');
+  eq(configReset.payload.configVersion, T.configVersion(currentConfig), 'new revision');
+  eq(repeatedReset.payload, configReset.payload, 'retry after success is safe');
+});
+
 const badJson = await callRoute(
   routeHandler,
   fakeRequest('POST', '/plugins/dsh-tool-exposure/save', { ...guard, origin: 'http://127.0.0.1:1130' }, '{not json'),
@@ -1376,6 +1434,48 @@ check('discoverMcpServers: manager、config 行与工具目录三来源合并', 
   eq(T.discoverMcpServers(ctx, catalogs), ['connector', 'from-tools', 'ida', 'managed', 'offline'], 'merged, validated, sorted');
   eq(T.discoverMcpServers({ get: () => undefined }, []), [], 'no sources means no servers');
 });
+
+const mcpRecovery = T.normalizeConfig({
+  roles: { writer: { mode: 'allow', groups: { '@mcp/reports': 'on' }, tools: { mcp__reports__write: 'off' } } },
+});
+const mcpInventory = (list, entries = () => []) => T.buildInventory({
+  tools: {
+    toolCatalog: () => [{ name: 'mcp__active__read', provider: { plugin: '@deepseek-ai/dsh-mcp-client', mcpServer: 'active' } }],
+    presetToolCatalog() { return this.toolCatalog(); },
+  },
+  get(key) {
+    if (key === 'configEditor') return { entries };
+    if (key === 'mcpManager') return { list };
+    if (key === 'agentPresets') return { list: () => [{ id: 'writer' }] };
+  },
+}, mcpRecovery);
+const disabledInventory = await mcpInventory(() => [
+  { name: 'reports', configured: true, status: { state: 'disabled' } },
+  { name: 'active', configured: true, status: { state: 'disabled' } },
+  { name: 'gone', configured: false, status: { state: 'disabled' } },
+  { name: 'instructions', configured: true, status: { state: 'connected' } },
+], () => [
+  { options: { name: '@deepseek-ai/dsh-mcp-manager/server', disabled: true, config: { serverName: 'direct' } } },
+  { options: { name: '@deepseek-ai/dsh-mcp-client', disabled: true, config: { serverName: 'instructions' } } },
+]);
+const resumedInventory = await mcpInventory(() => [{ name: 'reports', configured: true, status: { state: 'connecting' } }]);
+check('inventory: disabled MCP servers stay dormant until re-enabled, unlike live or prompt-only servers', () => {
+  eq(disabledInventory.disabledMcpServers, ['direct', 'reports'], 'disabled sources');
+  eq(disabledInventory.mcpServers, [{ name: 'active', toolCount: 1 }, { name: 'instructions', toolCount: 0 }], 'live and prompt-only');
+  eq(disabledInventory.diagnostics, [], 'no warnings for disabled servers');
+  eq(resumedInventory.mcpServers.map(server => server.name), ['active', 'reports'], 'returning server');
+  eq(resumedInventory.disabledMcpServers, undefined, 'no longer disabled');
+  eq(disabledInventory.configVersion, resumedInventory.configVersion, 'no policy change');
+  eq(resumedInventory.roles[0].tools, { mcp__reports__write: 'off' }, 'tool override retained');
+  eq(resumedInventory.roles[0].groups, { '@mcp/reports': 'on' }, 'server rule retained');
+});
+for (const partial of [await mcpInventory(() => null), await mcpInventory(() => [], () => null)]) {
+  check('inventory: a malformed server or configuration list suspends cleanup', () => {
+    eq(partial.roles[0].catalogComplete, false, 'partial list');
+    ok(partial.diagnostics.some(item => item.text.includes('MCP')), 'incomplete scan diagnostic');
+    eq(partial.roles[0].tools, mcpRecovery.roles.writer.tools, 'preserved tool override');
+  });
+}
 
 function makeView(overrides = {}) {
   return {
