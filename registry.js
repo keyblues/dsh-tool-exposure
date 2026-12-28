@@ -250,6 +250,9 @@ class ToolExposureRegistry extends StepTools {
   exposureRecords = new Map();
   exposureIncludes = new Map();
   extensionRows = new Map();
+  // A disabled bundle can still own saved preferences. This cache only
+  // informs the editor, never tool attribution or admission.
+  exposureBundleNames = new Set();
   catalogRevision = 0;
   presetCatalogs = new Map();
 
@@ -405,9 +408,14 @@ export default {
       const refresh = async () => {
         const current = ++generation;
         try {
-          const rows = extensionRows(await manager.listBundles());
-          if (generation !== current || (rows.size === registry.extensionRows.size
-            && [...rows].every(([key, bundle]) => registry.extensionRows.get(key) === bundle))) return;
+          const bundles = await manager.listBundles();
+          if (generation !== current) return;
+          const rows = extensionRows(bundles);
+          registry.exposureBundleNames = new Set(bundles
+            .filter(bundle => bundle.enabled || bundle.installed || bundle.availability === 'installation' || bundle.availability === 'profile')
+            .map(bundle => bundle.name));
+          if (rows.size === registry.extensionRows.size
+            && [...rows].every(([key, bundle]) => registry.extensionRows.get(key) === bundle)) return;
           registry.extensionRows = rows;
           registry.catalogRevision++;
           registry.presetCatalogs.clear();

@@ -48,7 +48,9 @@ DSH 0.4 将单项注册查询从 `registered()` 改为公开的 `getRegistration
 
 会话创建时通过 `agent.ctx` 注册作用域监听器。资源名单 `mcp-resource-servers` 依据服务器组规则和当轮可用的共享资源工具裁剪。服务器说明 `mcp:<server>` 核对同一注册作用域的工具。共享工具说明按本轮声明和 PTC 绑定生成。DSH 0.3 和 0.4 增量更新时，隐藏段落标记为 `retire`，由宿主判断它是否曾经生效并处理撤销。`/reset` 同时解除工具限制和监听器，并记录会话的解除状态。
 
-页面提交时携带配置版本。宿主在配置编辑器的写锁内校验，冲突返回 409，重复提交相同结果视为成功。旧版无版本请求仍兼容，没有并发冲突保护。页面请求清单时带 `x-dsh-tool-exposure-catalog: refs-v1`，角色工具中的整数是 `globalTools` 下标，缺少对应角色键表示目录与全局相同，空数组表示该角色目录为空。未带该头时仍返回完整清单。
+页面提交时携带配置版本。宿主在配置编辑器的写锁内校验，冲突返回 409，重复提交相同结果视为成功。旧版无版本请求仍兼容，没有并发冲突保护。页面请求清单时带 `x-dsh-tool-exposure-catalog: refs-v1`，角色工具中的整数是 `globalTools` 下标，缺少对应角色键表示目录与全局相同，空数组表示该角色目录为空。未带该头时仍返回完整清单。清单按需附带 `installedPluginGroups`（已引用且仍安装在本机的插件组）和 `disabledMcpServers`（显式停用的 MCP 服务器），仅用于阻止页面误清理规则，不影响运行时归属或准入。
+
+页面打开时会按宿主能力合并订阅 `plugin-manager/changed`、`settings/document-updated`（仅 `agent-preset-registry`、`ui-settings`、`mcp-manager`）和 `connection/reset`，并在具备 `remote.mcpManager` 且 `remoteAccess` 授权 `mcpManager/watch` 时监听 MCP 状态流（仅用状态变化触发重新读取 `/inventory`，不直接使用流内数据；忽略重连重试噪音）。缺少这些服务或只读客户端仍可通过窗口聚焦或手动「重新扫描」刷新。
 
 ## 运行检查
 
@@ -136,5 +138,6 @@ Cordis 卸载工具服务时，普通查询已无法获取服务，但旧服务�
 | `GET /effective?role=standard` | 查看指定角色在已保存策略下的可见和隐藏工具，以及每个 MCP 服务器的提示词可见性。 |
 | `GET /debug/agents` | 查看已加载 Agent 的预设、当前限制、提示词过滤器状态和启动状态。 |
 | `POST /save` | 校验并提交草稿。版本冲突返回 `409`，JSON 请求体上限为 256 KiB。 |
+| `POST /reset-config` | 请求体须携带清单中的 `configVersion`。在同一写锁内恢复本插件的安装默认值，清空所有自定义组和角色规则，版本冲突返回 `409`。仅影响新建会话。 |
 | `POST /reset` | 解除本插件对当前已加载会话和子代理的限制（含提示词裁剪）。 |
 | `POST /debug/apply` | 为当前已加载会话和子代理重算策略，逐个返回结果和失败原因。 |

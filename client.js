@@ -11,6 +11,7 @@
  * 与 Host 半的契约（必须与 index.js 保持一致）：
  *   GET  /plugins/dsh-tool-exposure/inventory
  *   POST /plugins/dsh-tool-exposure/save
+ *   POST /plugins/dsh-tool-exposure/reset-config
  *   POST /plugins/dsh-tool-exposure/reset
  *   所有请求带 x-dsh-tool-exposure-plugin: 1 与 cache: 'no-store'。
  *
@@ -30,6 +31,7 @@ window.__ModuleLoader__.load({
     /** Same-origin Host routes (must stay in sync with ROUTE_PREFIX in index.js). */
     const ROUTE_INVENTORY = '/plugins/dsh-tool-exposure/inventory';
     const ROUTE_SAVE = '/plugins/dsh-tool-exposure/save';
+    const ROUTE_RESET_CONFIG = '/plugins/dsh-tool-exposure/reset-config';
     const ROUTE_RESET = '/plugins/dsh-tool-exposure/reset';
 
     /** Guard header the Host requires; it rejects every request without it with 403. */
@@ -254,6 +256,7 @@ window.__ModuleLoader__.load({
     const SAVE_RESCAN_DELAY_MS = 800;
     const RESCAN_RETRY_MS = 600;
     const RESCAN_RETRIES = 3;
+    const CATALOG_CHANGE_DELAY_MS = 250;
 
     /** Successful notices fade out on their own. */
     const NOTICE_TTL_MS = 4000;
@@ -335,8 +338,6 @@ window.__ModuleLoader__.load({
         noGlobalTools: 'This role has no manageable tools.',
         groupTools: '{count} tools',
         groupPartial: 'partly visible',
-        groupNoTools: 'no matching tools',
-        groupEmpty: 'no tools',
         expand: 'Expand',
         collapse: 'Collapse',
         toolVisible: 'visible',
@@ -378,6 +379,11 @@ window.__ModuleLoader__.load({
         discarded: 'Draft discarded.',
         rescan: 'Rescan',
         rescanning: 'Scanning…',
+        resetConfig: 'Reset settings',
+        resetConfigConfirm: 'Reset Tool Exposure to its defaults?\n\nThis immediately deletes all custom groups, all role rules (including missing presets), and unsaved edits. New sessions will use automatic grouping and show all tools allowed by DSH. Existing sessions keep their rules.',
+        resettingConfig: 'Resetting settings…',
+        resetConfigDone: 'Settings reset. New sessions will use the defaults.',
+        resetConfigFailed: 'Could not reset settings: {error}',
         lift: 'Remove tool restrictions from current sessions',
         lifting: 'Lifting…',
         liftConfirm: 'Lift every restriction this plugin applied to live sessions?',
@@ -488,8 +494,6 @@ window.__ModuleLoader__.load({
         noGlobalTools: '此角色暂无可管理的工具。',
         groupTools: '{count} 个工具',
         groupPartial: '部分可见',
-        groupNoTools: '没有匹配到工具',
-        groupEmpty: '暂无工具',
         expand: '展开',
         collapse: '收起',
         toolVisible: '可见',
@@ -531,6 +535,11 @@ window.__ModuleLoader__.load({
         discarded: '已放弃未保存的修改。',
         rescan: '重新扫描',
         rescanning: '扫描中…',
+        resetConfig: '重置配置',
+        resetConfigConfirm: '确定将「工具暴露」恢复为默认配置吗？\n\n确认后立即清空所有自定义工具组、全部角色规则（含已移除的角色）和未保存的修改。新建会话将自动分组，默认显示 DSH 允许的所有工具。已有会话保持原规则。',
+        resettingConfig: '正在重置配置…',
+        resetConfigDone: '配置已重置，新建会话使用默认设置。',
+        resetConfigFailed: '重置配置失败：{error}',
         lift: '解除所有当前会话的工具限制',
         lifting: '解除中…',
         liftConfirm: '确定解除本插件在所有现有会话上注册的工具限制吗？',
@@ -664,10 +673,10 @@ window.__ModuleLoader__.load({
       return error instanceof Error && error.message !== '' ? error.message : String(error);
     }
 
-    function saveFailureNotice(error) {
+    function saveFailureNotice(error, reset) {
       const text = error?.code === 'config_conflict'
         ? t('saveConflict')
-        : fill(t('saveFailed'), { error: errorTextOf(error) });
+        : fill(reset ? t('resetConfigFailed') : t('saveFailed'), { error: errorTextOf(error) });
       return { tone: 'error', text };
     }
 
@@ -766,6 +775,99 @@ window.__ModuleLoader__.load({
     /* ------------------------------------------------------------------ */
     /* 草稿模型（与 Host normalizeConfig / normalizeDraft 对齐）            */
     /* ------------------------------------------------------------------ */
+
+    // Cleanup looks for registrations across the installation. The visible
+    // catalog of a single preset can be narrower, and a custom group can
+    // temporarily take ownership of every tool from an installed provider.
+    function knownRegistrations(inventory) {
+      const groups = new Set(['@official', CORE_GROUP, '@unknown', ...(inventory.installedPluginGroups ?? [])]);
+      const tools = new Set();
+      const prefixes = new Set();
+      const addServer = (name) => {
+        if (typeof name !== 'string' || !MCP_SERVER_NAME.test(name)) return;
+        groups.add('@mcp/' + name);
+        prefixes.add('mcp__' + name + '__');
+      };
+      for (const server of inventory.mcpServers ?? []) addServer(server?.name);
+      for (const name of inventory.disabledMcpServers ?? []) addServer(name);
+      for (const role of inventory.roles ?? []) {
+        for (const name of role.scopedServers ?? []) addServer(name);
+      }
+      const catalogs = new Set([inventory.globalTools ?? inventory.tools, ...Object.values(inventory.roleTools ?? {})]);
+      for (const rows of catalogs) {
+        if (!Array.isArray(rows)) continue;
+        for (const tool of rows) {
+          if (!tool?.name || tool.name === 'run_code') continue;
+          tools.add(tool.name);
+          for (const name of tool.deferredTools ?? []) tools.add(name);
+          const group = providerGroup(tool.provider);
+          groups.add(group.id);
+          if (group.id === CORE_GROUP) groups.add('@plugin/' + tool.provider.plugin);
+          if (group.kind === 'mcp') addServer(tool.provider.mcpServer);
+        }
+      }
+      // A disconnected server and an on-demand loader may list no tools.
+      // Server names can themselves contain "__", so use the full prefix.
+      const servers = [...prefixes];
+      return { groups, hasTool: name => tools.has(name)
+        || (name.startsWith('mcp__') && servers.some(prefix => name.startsWith(prefix))) };
+    }
+
+    // This optional stream only invalidates the preview. Read the actual
+    // catalog via the guarded inventory route, never from a status frame.
+    function watchServers(ctx, refresh) {
+      if (typeof ctx.inject !== 'function') return;
+      let previous;
+      let scope;
+      try {
+        // Cordis enforces dotted-service injection on `remote.mcpManager`.
+        scope = ctx.inject(['remote', 'remote.mcpManager', 'remoteAccess'], (owner) => {
+          try {
+            const access = owner.remoteAccess;
+            const remote = owner.remote;
+            const mcp = remote?.mcpManager;
+            if (!access?.whenAccess || !remote?.$stream || !mcp?.watch) return;
+            return access.whenAccess('mcpManager/watch', () => {
+              let stream;
+              try {
+                stream = remote.$stream({
+                  name: 'Tool exposure MCP status',
+                  open: signal => mcp.watch(signal),
+                  ended: () => new Error('MCP status stream ended'),
+                });
+              } catch {
+                return [];
+              }
+              const follow = async () => {
+                for await (const item of stream) {
+                  if (stream.signal.aborted) return;
+                  const rows = Array.isArray(item.value) ? item.value : [];
+                  const current = JSON.stringify(rows.map(server => [
+                    server?.name,
+                    server?.configured,
+                    server?.status?.state,
+                    server?.status?.toolCount,
+                    server?.status?.connectedAt,
+                  ]));
+                  item.accept();
+                  if (previous !== undefined && current !== previous) refresh();
+                  previous = current;
+                }
+              };
+              // An unsupported stream must not disable focus or manual refresh.
+              void follow().catch(() => {});
+              return () => { void stream.dispose().catch(() => {}); };
+            });
+          } catch {
+            // Focus and manual scans remain available if stream setup fails.
+          }
+        });
+      } catch {
+        // Not all DSH versions expose the remote access service.
+        return;
+      }
+      return () => { void Promise.resolve(scope?.dispose?.()).catch(() => {}); };
+    }
 
     function draftFromInventory(payload) {
       const sources = {};
@@ -1015,7 +1117,7 @@ window.__ModuleLoader__.load({
     function ToolExposurePage(props = {}) {
       const memory = props.memory;
       const cached = memory?.snapshot;
-      const restored = cached?.dirty || memory?.pendingSave || memory?.awaitingSnapshot ? cached : null;
+      const restored = cached?.dirty || cached?.addForm || cached?.renameForm || memory?.pendingSave || memory?.awaitingSnapshot ? cached : null;
       const [phase, setPhase] = React.useState(restored?.inventory ? 'ready' : 'loading');
       const [inventory, setInventory] = React.useState(restored?.inventory || null);
       const [draft, setDraft] = React.useState(restored?.draft || null);
@@ -1024,7 +1126,7 @@ window.__ModuleLoader__.load({
       // 显示“已保存”和“有未保存的修改”。
       const [baseline, setBaseline] = React.useState(restored?.baseline || null);
       const [configVersion, setConfigVersion] = React.useState(restored?.configVersion ?? null);
-      const [busy, setBusy] = React.useState(memory?.pendingSave ? 'save' : '');
+      const [busy, setBusy] = React.useState(memory?.pendingSave?.action || '');
       const [notice, setNotice] = React.useState(restored?.notice || null);
       const [errorText, setErrorText] = React.useState('');
       const [selectedRole, setSelectedRole] = React.useState(cached?.selectedRole || '');
@@ -1036,16 +1138,18 @@ window.__ModuleLoader__.load({
       const filterActive = toolQuery.trim() !== '' || visibility !== 'all';
       const shownExpansion = filterActive ? filteredExpanded : expanded;
       const setShownExpansion = filterActive ? setFilteredExpanded : setExpanded;
-      const [manageOpen, setManageOpen] = React.useState(false);
-      const [addForm, setAddForm] = React.useState(null);
+      const [manageOpen, setManageOpen] = React.useState(Boolean(restored?.addForm || restored?.renameForm));
+      const [addForm, setAddForm] = React.useState(restored?.addForm ?? null);
       const [liftConfirm, setLiftConfirm] = React.useState(false);
       const [showEffective, setShowEffective] = React.useState(false);
-      const [renameForm, setRenameForm] = React.useState(null);
+      const [renameForm, setRenameForm] = React.useState(restored?.renameForm ?? null);
       const mounted = React.useRef(true);
       const seq = React.useRef(0);
       const draftRef = React.useRef(null);
+      const formRef = React.useRef(false);
       const savingRef = React.useRef(Boolean(memory?.pendingSave));
       draftRef.current = draft;
+      formRef.current = Boolean(addForm || renameForm);
 
       React.useEffect(() => {
         mounted.current = true;
@@ -1055,15 +1159,17 @@ window.__ModuleLoader__.load({
         };
       }, []);
 
-      const updateCatalog = React.useCallback((payload) => {
+      const updateCatalog = React.useCallback((payload, initial) => {
         const roleIds = (Array.isArray(payload.roles) ? payload.roles : [])
           .filter((role) => isObject(role) && typeof role.id === 'string' && role.id !== '')
           .map((role) => role.id);
         setInventory(payload);
-        setSelectedRole((current) => (roleIds.includes(current) ? current : roleIds[0] || ''));
+        // Never move the editor to another role under the user's cursor.
+        // An absent selection can resume when the same preset is reloaded.
+        setSelectedRole((current) => current && (!initial || roleIds.includes(current)) ? current : roleIds[0] || '');
       }, []);
 
-      const applyInventory = React.useCallback((payload, manual = false, keepDraft = false) => {
+      const applyInventory = React.useCallback((payload, { initial, manual, keepDraft } = {}) => {
         const nextDraft = draftFromInventory(payload);
         const version = typeof payload.configVersion === 'string' ? payload.configVersion : null;
         const confirmation = memory?.awaitingSnapshot;
@@ -1073,8 +1179,9 @@ window.__ModuleLoader__.load({
             && version !== confirmation.baseVersion;
           if (!externalUpdate && !matchesSavedConfig(payload, confirmation, nextDraft)) return false;
           memory.awaitingSnapshot = null;
+          setNotice((current) => current?.kind === 'rescanWaiting' ? null : current);
         }
-        updateCatalog(payload);
+        updateCatalog(payload, initial);
         if (keepDraft) return true;
         setDraft(nextDraft);
         setBaseline(nextDraft);
@@ -1093,7 +1200,7 @@ window.__ModuleLoader__.load({
         try {
           const payload = await requestJson(ROUTE_INVENTORY);
           if (!mounted.current || token !== seq.current) return;
-          applyInventory(payload);
+          applyInventory(payload, { initial: true });
         } catch (error) {
           if (!mounted.current || token !== seq.current) return;
           setErrorText(errorTextOf(error));
@@ -1104,23 +1211,6 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!restored?.inventory) void load();
       }, [load]);
-
-      React.useEffect(() => {
-        const pending = memory?.pendingSave;
-        if (!pending) return;
-        void pending.then(({ postedDraft, confirmation }) => {
-          if (!mounted.current) return;
-          setBaseline(postedDraft);
-          setConfigVersion(confirmation.version);
-          setNotice({ tone: 'ok', text: t('saved') });
-          void refreshAfterSave(confirmation);
-        }, (error) => {
-          if (mounted.current) setNotice(saveFailureNotice(error));
-        }).finally(() => {
-          savingRef.current = false;
-          if (mounted.current) setBusy('');
-        });
-      }, [memory]);
 
       // 成功提示自动消失，其他提示可手动关闭。
       React.useEffect(() => {
@@ -1150,7 +1240,8 @@ window.__ModuleLoader__.load({
               setNotice((current) => current?.kind === 'rescanWaiting' ? null : current);
               // 后台重扫期间用户又改了草稿：不能用服务端状态覆盖。
               if (draftRef.current === null) return;
-              applyInventory(payload, false, stableSnapshot(serializeDraft(draftRef.current)) !== confirmation.snapshot);
+              applyInventory(payload, { keepDraft: formRef.current
+                || stableSnapshot(serializeDraft(draftRef.current)) !== confirmation.snapshot });
               return;
             } catch {
               if (!stillCurrent()) return;
@@ -1440,6 +1531,7 @@ window.__ModuleLoader__.load({
         return { global, roles };
       }, [inventory, draft?.discovery, draft?.sources]);
 
+      const known = React.useMemo(() => inventory && knownRegistrations(inventory), [inventory]);
       const policies = React.useMemo(() => {
         if (!catalogs) return null;
         const roleViews = Object.create(null);
@@ -1452,25 +1544,19 @@ window.__ModuleLoader__.load({
           const policy = resolveRolePolicy(rules, role.id, index);
           const { configured, visible, hidden } = policy;
           const overrides = roleEntryOf(rules, role.id);
-          // Compare against this preset's draft index. A failed preset mount
-          // only has a fallback catalog and cannot establish absence.
+          // A failed preset mount only has a fallback catalog. Neither a
+          // temporary role restriction nor manual mode proves an uninstall.
           if (configured && role.catalogComplete && !role.broken && !matchProblem) {
-            const groupIds = new Set(index.groups.map((group) => group.id));
-            for (const [name, id] of index.owner) {
-              if (id === CORE_GROUP) groupIds.add('@plugin/' + index.providers.get(name).plugin);
-            }
             for (const [key, value] of Object.entries(overrides.groups)) {
-              if (key === '@official') continue;
-              if (!groupIds.has(key) && (draft.discovery || !key.startsWith('@'))) {
+              if (baseline?.roles[role.id]?.groups[key] !== value) continue;
+              if (Object.hasOwn(draft.sources, key) || known.groups.has(key)) continue;
+              if (draft.discovery || !key.startsWith('@')) {
                 inactive.push({ roleId: role.id, field: 'groups', key, value });
               }
             }
-            // A switch to manual mode can leave installed tools temporarily unmanaged.
-            const manualRows = !draft.discovery && (Object.hasOwn(inventory.roleTools ?? {}, role.id)
-              ? inventory.roleTools[role.id] : inventory.globalTools ?? inventory.tools);
-            const inherited = manualRows ? new Set(manualRows.flatMap(tool => [tool.name, ...(tool.deferredTools ?? [])])) : null;
             for (const [key, value] of Object.entries(overrides.tools)) {
-              if (index.providers.has(key) || deferred.has(key) || inherited?.has(key)) continue;
+              if (baseline?.roles[role.id]?.tools[key] !== value) continue;
+              if (known.hasTool(key)) continue;
               inactive.push({ roleId: role.id, field: 'tools', key, value });
             }
           }
@@ -1489,7 +1575,7 @@ window.__ModuleLoader__.load({
           };
         }
         return { roles: roleViews, inactive, problems: matchProblem };
-      }, [catalogs, inventory, draft]);
+      }, [catalogs, inventory, draft, baseline, known]);
       const view = policies && { ...policies, ...(catalogs.roles.get(selectedRole) ?? catalogs.global) };
 
       const draftSnapshot = React.useMemo(() => (draft === null ? '' : stableSnapshot(draft)), [draft]);
@@ -1508,62 +1594,91 @@ window.__ModuleLoader__.load({
       const activeView = activeRole !== null && view !== null ? view.roles[activeRole.id] || null : null;
       if (memory && inventory && draft) {
         memory.snapshot = {
-          inventory, draft, baseline, configVersion, selectedRole, expanded, filteredExpanded, toolQuery, roleQuery, visibility, dirty, notice,
+          inventory, draft, baseline, configVersion, selectedRole, expanded, filteredExpanded, toolQuery, roleQuery, visibility,
+          addForm, renameForm, dirty, notice,
         };
       }
 
-      const save = React.useCallback(async () => {
-        if (savingRef.current || busy !== '' || draft === null) return;
-        if (!editable) {
-          setNotice({ tone: 'error', text: readonlyHint });
-          return;
-        }
-        if (problems !== '') {
-          setNotice({ tone: 'error', text: problems });
-          return;
-        }
-        if (!dirty) return;
-        savingRef.current = true;
-        seq.current += 1;
-        setBusy('save');
-        setNotice(null);
-        const postedDraft = JSON.parse(JSON.stringify(draft));
-        const body = serializeDraft(postedDraft);
-        const snapshot = stableSnapshot(body);
-        if (configVersion !== null) body.configVersion = configVersion;
-        const pending = requestJson(ROUTE_SAVE, { method: 'POST', body: JSON.stringify(body) }).then((payload) => {
-          if (payload.saved !== true) throw new Error(typeof payload.error === 'string' && payload.error !== '' ? payload.error : t('saveFailedShort'));
-          const version = typeof payload.configVersion === 'string' ? payload.configVersion : null;
-          const confirmation = { snapshot, version, baseVersion: configVersion };
-          if (memory) memory.awaitingSnapshot = confirmation;
-          if (memory?.snapshot) {
-            memory.snapshot = { ...memory.snapshot, baseline: postedDraft, configVersion: version,
-              dirty: stableSnapshot(memory.snapshot.draft) !== stableSnapshot(postedDraft), notice: { tone: 'ok', text: t('saved') } };
-          }
-          return { postedDraft, confirmation };
-        });
-        if (memory) memory.pendingSave = pending;
+      // A save or reset may finish after navigating away and reopening the panel.
+      const followSave = React.useCallback(async (pending) => {
+        const reset = pending.action === 'resetConfig';
         try {
-          const { confirmation } = await pending;
+          const { postedDraft, confirmation, notice, resetSelection } = await pending.request;
           if (!mounted.current) return;
-          setNotice({ tone: 'ok', text: t('saved') });
-          // 配置已写盘：先把当前草稿记为新的基线，再后台重扫（重扫失败也不影响脏状态，
-          // 且不长时间锁住整页交互）。
+          if (reset) {
+            setDraft(postedDraft);
+            setSelectedRole(resetSelection);
+            setRoleQuery('');
+            setToolQuery('');
+            setVisibility('all');
+            setAddForm(null);
+            setRenameForm(null);
+            setLiftConfirm(false);
+          }
+          setNotice(notice);
           setBaseline(postedDraft);
           setConfigVersion(confirmation.version);
           void refreshAfterSave(confirmation);
         } catch (error) {
-          const failure = saveFailureNotice(error);
+          const failure = saveFailureNotice(error, reset);
           if (memory && error?.code === 'config_conflict') memory.awaitingSnapshot = null;
           if (memory?.snapshot) memory.snapshot.notice = failure;
-          if (!mounted.current) return;
-          setNotice(failure);
+          if (mounted.current) setNotice(failure);
         } finally {
           if (memory?.pendingSave === pending) memory.pendingSave = null;
           savingRef.current = false;
           if (mounted.current) setBusy('');
         }
-      }, [busy, draft, editable, readonlyHint, problems, dirty, configVersion, refreshAfterSave, memory]);
+      }, [refreshAfterSave, memory]);
+
+      React.useEffect(() => {
+        if (memory?.pendingSave) void followSave(memory.pendingSave);
+      }, [memory, followSave]);
+
+      const save = (action = 'save') => {
+        if (savingRef.current || busy !== '' || draft === null) return;
+        const reset = action === 'resetConfig';
+        if (!editable) {
+          setNotice({ tone: 'error', text: readonlyHint });
+          return;
+        }
+        if (reset) {
+          if (configVersion === null || !window.confirm?.(t('resetConfigConfirm'))) return;
+        } else if (problems !== '') {
+          setNotice({ tone: 'error', text: problems });
+          return;
+        } else if (!dirty) return;
+        savingRef.current = true;
+        seq.current += 1;
+        setBusy(action);
+        setNotice(null);
+        // Reset bypasses draft validation and never sends legacy rules to the host.
+        const postedDraft = reset ? draftFromInventory({ discovery: true }) : JSON.parse(JSON.stringify(draft));
+        const rules = serializeDraft(postedDraft);
+        const snapshot = stableSnapshot(rules);
+        const body = reset ? {} : rules;
+        if (configVersion !== null) body.configVersion = configVersion;
+        const route = reset ? ROUTE_RESET_CONFIG : ROUTE_SAVE;
+        const request = requestJson(route, { method: 'POST', body: JSON.stringify(body) }).then((payload) => {
+          if (payload.saved !== true) throw new Error(typeof payload.error === 'string' && payload.error !== '' ? payload.error : t('saveFailedShort'));
+          const version = typeof payload.configVersion === 'string' ? payload.configVersion : null;
+          const confirmation = { snapshot, version, baseVersion: configVersion };
+          const notice = { tone: 'ok', text: reset ? t('resetConfigDone') : t('saved') };
+          const resetSelection = activeRole?.id ?? roles[0]?.id ?? '';
+          if (memory) memory.awaitingSnapshot = confirmation;
+          if (memory?.snapshot) {
+            const savedDraft = reset ? postedDraft : memory.snapshot.draft;
+            memory.snapshot = { ...memory.snapshot, draft: savedDraft, baseline: postedDraft, configVersion: version,
+              ...(reset ? { selectedRole: resetSelection, roleQuery: '', toolQuery: '', visibility: 'all',
+                addForm: null, renameForm: null } : {}),
+              dirty: stableSnapshot(savedDraft) !== stableSnapshot(postedDraft), notice };
+          }
+          return { postedDraft, confirmation, notice, resetSelection };
+        });
+        const pending = { action, request };
+        if (memory) memory.pendingSave = pending;
+        void followSave(pending);
+      };
 
       const rescan = React.useCallback(async (background = false) => {
         if (busy !== '' || savingRef.current || !inventory) return;
@@ -1578,7 +1693,7 @@ window.__ModuleLoader__.load({
           const sameVersion = configVersion !== null
             ? payload.configVersion === configVersion
             : stableSnapshot(serializeDraft(draftFromInventory(payload))) === stableSnapshot(serializeDraft(baseline));
-          const editing = dirty || draftRef.current !== draft;
+          const editing = dirty || draftRef.current !== draft || formRef.current;
           const waitingForReload = memory?.awaitingSnapshot && payload.configVersion === memory.awaitingSnapshot.baseVersion;
           if (editing && !sameVersion && !waitingForReload) {
             if (background || !window.confirm?.(t('rescanDiscard'))) {
@@ -1587,9 +1702,9 @@ window.__ModuleLoader__.load({
             }
           }
           const keepDraft = (editing || background) && sameVersion;
-          if (applyInventory(payload, !background, keepDraft)) {
+          if (applyInventory(payload, { manual: !background, keepDraft })) {
             if (!background) setNotice({ tone: 'ok', text: keepDraft ? t('rescanKept') : t('rescanDone') });
-          } else if (memory?.awaitingSnapshot) {
+          } else if (!background && memory?.awaitingSnapshot) {
             setNotice({ tone: 'info', kind: 'rescanWaiting', text: t('rescanWaiting') });
           }
         } catch (error) {
@@ -1603,15 +1718,36 @@ window.__ModuleLoader__.load({
         }
       }, [busy, inventory, dirty, draft, baseline, configVersion, applyInventory, memory, refreshAfterSave]);
 
-      // A draft can outlive an installation change while the panel is closed.
-      const scanRef = React.useRef(rescan);
-      scanRef.current = rescan;
+      // Coalesce Host notifications. A change during a foreground operation
+      // gets one read after it finishes, without interrupting a save or scan.
+      const [refreshRequested, setRefreshRequested] = React.useState(false);
       React.useEffect(() => {
-        const refresh = () => { if (!memory?.awaitingSnapshot) void scanRef.current(true); };
-        if (restored?.dirty) refresh();
+        let timer;
+        const refresh = () => {
+          clearTimeout(timer);
+          setRefreshRequested(true);
+        };
+        const schedule = () => {
+          clearTimeout(timer);
+          timer = setTimeout(refresh, CATALOG_CHANGE_DELAY_MS);
+        };
+        if (memory) memory.scheduleRefresh = schedule;
+        const stopWatching = props.watchServers?.(schedule);
+        if (restored && !memory?.pendingSave && !memory?.awaitingSnapshot) refresh();
         window.addEventListener('focus', refresh);
-        return () => window.removeEventListener('focus', refresh);
-      }, [memory]);
+        return () => {
+          stopWatching?.();
+          clearTimeout(timer);
+          if (memory?.scheduleRefresh === schedule) memory.scheduleRefresh = null;
+          window.removeEventListener('focus', refresh);
+        };
+      }, [memory, props.watchServers]);
+      React.useEffect(() => {
+        if (!refreshRequested || busy || phase === 'loading') return;
+        setRefreshRequested(false);
+        if (inventory) void rescan(true);
+        else void load();
+      }, [refreshRequested, busy, phase, inventory, rescan, load]);
 
       const removeInactive = (items) => {
         updateDraft((current) => {
@@ -1771,7 +1907,10 @@ window.__ModuleLoader__.load({
       }
 
       const query = toolQuery.trim().toLowerCase();
-      const filteredGroups = view.index.groups.map((group) => {
+      // Unmatched custom groups remain editable in Advanced settings. A
+      // server with no tools still controls its instructions and resources.
+      const activeGroups = view.index.groups.filter(group => group.switches.length || group.kind === 'mcp');
+      const filteredGroups = activeGroups.map((group) => {
         const first = providers.get(group.tools[0]);
         const provider = group.kind !== 'core' && group.kind !== 'mcp' && first
           && group.tools.every((name) => providers.get(name)?.plugin === first.plugin) ? first : null;
@@ -1809,12 +1948,9 @@ window.__ModuleLoader__.load({
         }
         return next;
       });
-      const hasManageableTools = view.index.managed.length > 0 || view.index.groups.some(group => group.kind === 'mcp');
+      const hasManageableTools = activeGroups.length > 0;
       const renderGroup = (group) => {
         const isOpen = group.open;
-        const emptyLabel = group.serverOnly
-          ? t('mcpPromptOnly')
-          : group.match.includes('*') ? t('groupEmpty') : t('groupNoTools');
         let detail;
         if (group.kind === 'plugin' || group.kind === 'official') {
           const pkg = group.provider?.plugin;
@@ -1877,7 +2013,7 @@ window.__ModuleLoader__.load({
                   !group.serverOnly
                     ? h('span', { className: 'tx-groupCount' }, fill(t('groupTools'), { count: String(group.switches.length) }))
                     : null,
-                  group.tools.length === 0 ? h('span', { className: 'tx-sectionMeta' }, emptyLabel) : null,
+                  group.serverOnly ? h('span', { className: 'tx-sectionMeta' }, t('mcpPromptOnly')) : null,
                 ),
               ),
               h(Chevron, { open: isOpen }),
@@ -1890,7 +2026,7 @@ window.__ModuleLoader__.load({
               h(Switch, {
                 checked: state === 'all',
                 mixed: state === 'partial',
-                disabled: locked || activeRole === null || (group.tools.length === 0 && !group.serverOnly),
+                disabled: locked || activeRole === null,
                 label: `${group.label} · ${activeRole === null ? '' : activeRole.displayName}`,
                 onChange: () => {
                   if (activeRole === null) return;
@@ -1904,8 +2040,8 @@ window.__ModuleLoader__.load({
             ? h(
                 'div',
                 { className: 'tx-toolList' },
-                group.tools.length === 0
-                  ? h('div', { className: 'tx-toolEmpty' }, emptyLabel)
+                group.serverOnly
+                  ? h('div', { className: 'tx-toolEmpty' }, t('mcpPromptOnly'))
                   : group.matchingTools.map((name) => {
                       const provider = providers.get(view.deferred.get(name) ?? name);
                       return h(
@@ -1967,6 +2103,7 @@ window.__ModuleLoader__.load({
       const activeMode = activeView === null ? 'open' : activeView.mode;
       const legacyOfficial = draft.discovery && draft.roles[selectedRole]?.groups?.['@official'];
       const headerStatus = busy === 'save' ? t('saving')
+        : busy === 'resetConfig' ? t('resettingConfig')
         : busy === 'rescan' ? t('rescanning') : dirty ? t('unsaved') : t('intro');
 
       const header = h(
@@ -1978,12 +2115,16 @@ window.__ModuleLoader__.load({
             h('h2', { className: 'tx-title' }, h(Icon, { kind: 'eye' }), t('title')),
             h('p', { className: 'tx-intro', title: headerStatus, 'data-state': dirty && busy === '' ? 'dirty' : undefined }, headerStatus),
           ),
+          h('button', { type: 'button', className: 'tx-btn tx-back', onClick: props.onReturn,
+            disabled: typeof props.onReturn !== 'function', 'aria-label': t('back'), title: dirty ? t('draftKept') : t('back') },
+            h(Icon, { kind: 'back' }), h('span', null, t('back'))),
           h(
             'div',
             { className: 'tx-toolbar' },
-            h('button', { type: 'button', className: 'tx-btn tx-back', onClick: props.onReturn,
-              disabled: typeof props.onReturn !== 'function', title: dirty ? t('draftKept') : t('back') },
-              h(Icon, { kind: 'back' }), t('back')),
+            h('button', {
+              type: 'button', className: 'tx-btn tx-btnSm tx-btnDanger', disabled: locked || configVersion === null,
+              'aria-busy': busy === 'resetConfig', onClick: () => save('resetConfig'),
+            }, t('resetConfig')),
             h(
               'button',
               {
@@ -2008,7 +2149,7 @@ window.__ModuleLoader__.load({
                 disabled: locked || !dirty || !editable,
                 'aria-busy': busy === 'save',
                 title: !editable ? readonlyHint : problems !== '' ? problems : undefined,
-                onClick: () => void save(),
+                onClick: () => save(),
               },
               t('save'),
             ),
@@ -2018,18 +2159,6 @@ window.__ModuleLoader__.load({
       return frame(h(React.Fragment, null,
 
         !editable ? h('p', { className: 'tx-hint' }, readonlyHint) : null,
-        view.inactive.length > 0 ? h('details', { className: 'tx-inactive' },
-          h('summary', null, fill(t('inactiveTitle'), { count: view.inactive.length })),
-          h('p', { className: 'tx-rowDesc' }, t('inactiveHint')),
-          view.inactive.map((item) => h('div', { className: 'tx-inactiveRow', key: JSON.stringify(item) },
-            h('span', null, item.roleId, ' · ', item.field === 'groups' ? t('groupsTitle') : t('inactiveTool'),
-              ' · ', h('code', null, item.key), ' · ', item.value === 'on' ? t('toolVisible') : t('toolHidden')),
-            h('button', { type: 'button', className: 'tx-btn tx-btnSm', disabled: locked,
-              onClick: () => removeInactive([item]) }, t('inactiveRemove')),
-          )),
-          view.inactive.length > 1 ? h('button', { type: 'button', className: 'tx-btn tx-btnSm tx-btnOutline',
-            disabled: locked, onClick: () => removeInactive(view.inactive) }, t('inactiveAll')) : null,
-        ) : null,
         diagnostics.length > 0
           ? h(
               'div',
@@ -2107,7 +2236,7 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'tx-statValue' }, String(activeView.hiddenList.length)),
                   h('span', { className: 'tx-statLabel' }, t('statHidden'))),
                 h('div', { className: 'tx-stat' },
-                  h('span', { className: 'tx-statValue' }, String(view.index.groups.length)),
+                  h('span', { className: 'tx-statValue' }, String(activeGroups.length)),
                   h('span', { className: 'tx-statLabel' }, t('statGroups'))),
                 h('span', { className: 'tx-meter', 'aria-hidden': true },
                   h('span', { style: { width: 100 * activeView.visible.size / Math.max(1, view.index.managed.length) + '%' } })),
@@ -2506,6 +2635,19 @@ window.__ModuleLoader__.load({
             : null,
         ),
 
+        view.inactive.length > 0 ? h('details', { className: 'tx-inactive' },
+          h('summary', null, fill(t('inactiveTitle'), { count: view.inactive.length })),
+          h('p', { className: 'tx-rowDesc' }, t('inactiveHint')),
+          view.inactive.map((item) => h('div', { className: 'tx-inactiveRow', key: JSON.stringify(item) },
+            h('span', null, item.roleId, ' · ', item.field === 'groups' ? t('groupsTitle') : t('inactiveTool'),
+              ' · ', h('code', null, item.key), ' · ', item.value === 'on' ? t('toolVisible') : t('toolHidden')),
+            h('button', { type: 'button', className: 'tx-btn tx-btnSm', disabled: locked,
+              onClick: () => removeInactive([item]) }, t('inactiveRemove')),
+          )),
+          view.inactive.length > 1 ? h('button', { type: 'button', className: 'tx-btn tx-btnSm tx-btnOutline',
+            disabled: locked, onClick: () => removeInactive(view.inactive) }, t('inactiveAll')) : null,
+        ) : null,
+
         // 解除现有会话
         h(
           'section',
@@ -2584,7 +2726,7 @@ window.__ModuleLoader__.load({
 }
 .tx-page{box-sizing:border-box;width:100%;min-width:0;min-height:0;flex:1;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:20px var(--tx-page-inset) 48px;display:flex;flex-direction:column;align-items:center;gap:32px}
 .tx-page>*{flex:none;width:100%;max-width:var(--tx-content-width)}
-.tx-inactive{box-sizing:border-box;padding:10px 14px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px}
+.tx-inactive{box-sizing:border-box;margin-bottom:18px;padding:10px 14px;border:.5px solid var(--dsw-alias-border-l2);border-radius:var(--dsw-radius-md);color:var(--dsw-alias-label-secondary);font-size:13px;line-height:20px}
 .tx-inactive summary{cursor:pointer;font-weight:500}
 .tx-inactiveRow{display:flex;align-items:center;justify-content:space-between;gap:12px;overflow-wrap:anywhere;padding:6px 0;border-top:.5px solid var(--dsw-alias-border-l1)}
 .tx-inactive>.tx-btn{margin-top:8px}
@@ -2621,7 +2763,7 @@ window.__ModuleLoader__.load({
 .tx-advanced[open]>.tx-advancedSummary .tx-chevron{transform:rotate(90deg)}
 .tx-advanced>.tx-section{margin-bottom:18px}
 .tx-state{color:var(--dsw-alias-label-tertiary);margin:0;padding:24px 0}
-.tx-head{box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:16px;flex:none;width:100%;max-width:calc(var(--tx-content-width) + 2 * var(--tx-page-inset));margin-inline:auto;padding:20px var(--tx-page-inset) 15px;border-bottom:1px solid var(--tx-border)}
+.tx-head{box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:start;gap:10px;flex:none;width:100%;max-width:calc(var(--tx-content-width) + 2 * var(--tx-page-inset));margin-inline:auto;padding:20px var(--tx-page-inset) 15px;border-bottom:1px solid var(--tx-border)}
 .tx-title>.tx-icon{color:var(--tx-accent);width:23px;height:23px}
 .tx-headText{min-width:0;display:flex;flex-direction:column;gap:4px}
 .tx-title{display:flex;align-items:center;gap:9px;margin:0;font-size:21px;font-weight:600;line-height:28px}
@@ -2629,7 +2771,7 @@ window.__ModuleLoader__.load({
 .tx-intro[data-state=dirty]{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary))}
 .tx-toolbar{display:flex;align-items:center;gap:6px 10px;flex-wrap:wrap;justify-content:flex-end;min-width:0;white-space:nowrap}
 .tx-btn{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:4px;height:32px;padding:0 12px;border:none;border-radius:var(--dsw-radius-md);background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;line-height:20px;cursor:pointer}
-.tx-toolbar .tx-btn>.tx-icon{width:13px;height:13px}
+.tx-head .tx-btn>.tx-icon{width:13px;height:13px}
 .tx-toolbar .tx-btn[aria-busy=true]>.tx-icon{animation:tx-spin .85s linear infinite}
 .tx-btn:active:not(:disabled){background:var(--dsw-alias-interactive-bg-active)}
 .tx-btn:disabled{opacity:.4;cursor:not-allowed}
@@ -2821,6 +2963,20 @@ window.__ModuleLoader__.load({
 html[data-platform=darwin] .tx-head{padding-top:calc(28px + var(--dsh-frame-top-clearance,0px))}
 html[data-platform=darwin] .tx-topbar{padding-top:calc(10px + var(--dsh-frame-top-clearance,0px))}
 @media (max-width:767px){.tx-shell{--tx-page-inset:20px}}
+@container tool-exposure (max-width:760px){
+  .tx-head{grid-template-columns:minmax(0,1fr) auto;gap:4px 6px;padding-bottom:10px}
+  .tx-headText{display:contents}
+  .tx-title{align-self:center}
+  .tx-intro{grid-area:2/1/3/-1}
+  .tx-head>.tx-back{justify-self:end;margin-inline-end:-7px;padding-inline:7px}
+  .tx-toolbar{grid-column:1/-1;gap:4px;margin-top:4px}
+  .tx-toolbar .tx-btn{padding-inline:7px}
+  .tx-toolbar .tx-btnDanger{margin-inline-end:auto}
+}
+@container tool-exposure (max-width:390px){
+  .tx-head>.tx-back span{display:none}
+  .tx-toolbar .tx-btn{padding-inline:5px}
+}
 @container tool-exposure (max-width:620px){
   .tx-filterHint,.tx-overview .tx-rowText .tx-rowDesc{display:none}
   .tx-overview .tx-row{gap:6px;align-items:center}
@@ -2830,7 +2986,7 @@ html[data-platform=darwin] .tx-topbar{padding-top:calc(10px + var(--dsh-frame-to
   .tx-workspace .tx-toolControls{padding-top:0;gap:7px}
   .tx-workspace .tx-segBtn{padding-inline:8px;font-size:13px}
 }
-@container tool-exposure (max-width:620px){.tx-head{grid-template-columns:minmax(0,1fr);gap:8px;padding-bottom:10px}.tx-page{padding-top:12px}.tx-toolbar{justify-content:flex-start;gap:6px}.tx-toolbar .tx-btn{padding-inline:7px}.tx-toolControls{position:static}.tx-overview{padding:12px}.tx-expandActions{row-gap:0}.tx-subHead{display:none}.tx-workspace{gap:24px}.tx-roleCard{flex-basis:208px}.tx-roleIdentity{gap:4px 10px}.tx-stats{gap:6px 16px}.tx-toolControls{grid-template-columns:minmax(0,1fr)}.tx-toolControls>.tx-seg{justify-content:stretch}.tx-toolControls .tx-segBtn{flex:1}.tx-row{align-items:flex-start;flex-wrap:wrap;gap:12px}.tx-detailHead{flex-wrap:wrap}.tx-groupEnd{gap:6px}.tx-groupState{display:none}.tx-groupRow{gap:8px}.tx-groupIcon{width:36px;height:36px}.tx-groupIcon>.tx-icon{width:18px;height:18px}.tx-groupMain{gap:12px}.tx-groupMeta{font-size:11px;gap:4px}.tx-toolList{padding-inline:12px}.tx-groupRow{padding-inline:10px}.tx-draftHint{display:none}.tx-effective{grid-template-columns:1fr}.tx-manageRow,.tx-addGrid{grid-template-columns:1fr}.tx-manageFoot{justify-content:flex-start}.tx-rename{flex-wrap:wrap}.tx-chip{max-width:100%;box-sizing:border-box}}
+@container tool-exposure (max-width:620px){.tx-page{padding-top:12px}.tx-toolControls{position:static}.tx-overview{padding:12px}.tx-expandActions{row-gap:0}.tx-subHead{display:none}.tx-workspace{gap:24px}.tx-roleCard{flex-basis:208px}.tx-roleIdentity{gap:4px 10px}.tx-stats{gap:6px 16px}.tx-toolControls{grid-template-columns:minmax(0,1fr)}.tx-toolControls>.tx-seg{justify-content:stretch}.tx-toolControls .tx-segBtn{flex:1}.tx-row{align-items:flex-start;flex-wrap:wrap;gap:12px}.tx-detailHead{flex-wrap:wrap}.tx-groupEnd{gap:6px}.tx-groupState{display:none}.tx-groupRow{gap:8px}.tx-groupIcon{width:36px;height:36px}.tx-groupIcon>.tx-icon{width:18px;height:18px}.tx-groupMain{gap:12px}.tx-groupMeta{font-size:11px;gap:4px}.tx-toolList{padding-inline:12px}.tx-groupRow{padding-inline:10px}.tx-draftHint{display:none}.tx-effective{grid-template-columns:1fr}.tx-manageRow,.tx-addGrid{grid-template-columns:1fr}.tx-manageFoot{justify-content:flex-start}.tx-rename{flex-wrap:wrap}.tx-chip{max-width:100%;box-sizing:border-box}}
 @media (hover:hover){.tx-btn:hover:not(:disabled),.tx-groupRow:hover,.tx-roleCard:hover:not([data-active=true]){background:var(--dsw-alias-interactive-bg-hover)}.tx-btnPrimary:hover:not(:disabled){background:var(--dsw-alias-button-primary-hover)}.tx-segBtn:hover:not(:disabled){color:var(--dsw-alias-label-primary)}.tx-search:hover:not(:focus-within){border-color:var(--dsw-alias-border-l2)}}
 @media (pointer:coarse){.tx-search input,.tx-input{font-size:16px}.tx-btn{min-height:38px}}
 @media (prefers-reduced-motion:reduce){.tx-roleCard,.tx-chevron,.tx-switchThumb,.tx-segIndicator,.tx-segBtn{transition:none}.tx-notice,.tx-toolbar .tx-btn[aria-busy=true]>.tx-icon{animation:none}}
@@ -2867,14 +3023,29 @@ html[data-platform=darwin] .tx-topbar{padding-top:calc(10px + var(--dsh-frame-to
         };
       }, 'tool-exposure: stylesheet');
 
-      const memory = { snapshot: null, pendingSave: null, awaitingSnapshot: null };
+      const memory = { snapshot: null, pendingSave: null, awaitingSnapshot: null, scheduleRefresh: null };
+      const refresh = () => memory.scheduleRefresh?.();
+      const subscribe = listener => watchServers(ctx, listener);
+      ctx.on?.('connection/reset', refresh);
+      // Forwarded events are optional on older and read-only clients. Cordis
+      // owns the subscriptions, and only an open panel schedules a request.
+      ctx.inject?.(['remote'], (owner) => {
+        try {
+          owner.remote.$on('plugin-manager/changed', refresh);
+          owner.remote.$on('settings/document-updated', (namespace) => {
+            if (['agent-preset-registry', 'ui-settings', 'mcp-manager'].includes(namespace)) refresh();
+          });
+        } catch {
+          // Focus and manual scans remain available without forwarded events.
+        }
+      });
       ctx.slots.inject('main', () =>
         ctx.slots.register(
           {
             name: 'main',
             key: PANEL_ID,
             locale: NS,
-            inject: () => ({ memory, onReturn: () => ctx.layout.selectPanel(null) }),
+            inject: () => ({ memory, watchServers: subscribe, onReturn: () => ctx.layout.selectPanel(null) }),
           },
           ToolExposurePage,
         ),

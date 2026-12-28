@@ -103,6 +103,28 @@ try {
   assert.equal(index.owner.get('same_prefix_official'), '@official/core');
   console.log('PASS registry: uses actual registrar identity regardless of tool name prefixes');
 
+  let packages = [
+    { name: '@vendor/paused', enabled: false, installed: true },
+    { name: '@vendor/other', enabled: false, installed: true },
+    { name: '@vendor/missing', enabled: false, installed: false, availability: 'missing' },
+    { name: '@deepseek-ai/dsh-cua-bundle', enabled: false, availability: 'installation' },
+  ];
+  root.provide('pluginManager', { listBundles: async () => packages });
+  for (let i = 0; i < 30 && !tools.exposureBundleNames.has('@vendor/paused'); i++) await new Promise(setImmediate);
+  const pausedRules = Host.normalizeConfig({ roles: { reviewer: { groups: {
+    '@plugin/@vendor/paused': 'off', '@plugin/@vendor/missing': 'on', '@plugin/@deepseek-ai/dsh-cua-bundle': 'off',
+  } } } });
+  const paused = await Host.buildInventory(root, pausedRules);
+  assert.deepEqual(paused.installedPluginGroups, ['@plugin/@deepseek-ai/dsh-cua-bundle', '@plugin/@vendor/paused']);
+  assert.deepEqual(tools.toolCatalog(), catalog, 'installed packages cannot create tool registrations');
+  packages = [];
+  root.emit('plugin-manager/changed');
+  await new Promise(setImmediate);
+  const gone = await Host.buildInventory(root, pausedRules);
+  assert.equal(gone.installedPluginGroups, undefined);
+  assert.equal(gone.configVersion, paused.configVersion);
+  console.log('PASS registry: disabled bundles protect their group rules without exposing unreferenced packages');
+
   const presetA = newScope();
   const presetB = newScope();
   register(presetA.ctx, '@deepseek-ai/dsh-tool-files', 'read');

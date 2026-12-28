@@ -87,7 +87,7 @@ globalThis.fetch = async (url, init) => {
     if (pendingInventory) return json(await pendingInventory);
     return json(currentInventory);
   }
-  if (String(url).endsWith('/save')) {
+  if (String(url).endsWith('/save') || String(url).endsWith('/reset-config')) {
     if (saveGate) await saveGate;
     if (saveResult) return json(saveResult.body, saveResult.status);
     return json({ ok: true, saved: true, appliedTo: 'new-sessions' });
@@ -189,6 +189,23 @@ function loadModule() {
 
 const registrations = [];
 const panelSelections = [];
+const hostEvents = new Map();
+const mcpWatchState = {
+  allowed: false,
+  throwOnStream: false,
+  accessListeners: new Set(),
+  activeScopes: 0,
+  activeStreams: 0,
+  openCalls: 0,
+  push: null,
+  setAccess(next) {
+    this.allowed = next;
+    for (const listener of [...this.accessListeners]) listener(next);
+  },
+  emit(rows) {
+    if (this.push) this.push(rows);
+  },
+};
 let activePanelId = 'dsh-tool-exposure';
 function makeContext() {
   const dictionaries = {};
@@ -196,8 +213,120 @@ function makeContext() {
     panelInfo: { getSnapshot: () => ({ activePanelId }) },
     selectPanel(id) { activePanelId = id; panelSelections.push(id); },
   };
+  const on = (name, listener) => {
+    hostEvents.set(name, listener);
+    const off = () => hostEvents.delete(name);
+    cleanups.push(off);
+    return off;
+  };
+  const remoteAccess = {
+    whenAccess(action, callback) {
+      if (action !== 'mcpManager/watch') throw new Error('unexpected access action: ' + action);
+      let stop = null;
+      const sync = (allowed) => {
+        if (allowed && !stop) {
+          const result = callback();
+          stop = typeof result === 'function' ? result : () => {};
+        } else if (!allowed && stop) {
+          const dispose = stop;
+          stop = null;
+          dispose();
+        }
+      };
+      sync(mcpWatchState.allowed);
+      mcpWatchState.accessListeners.add(sync);
+      return () => {
+        mcpWatchState.accessListeners.delete(sync);
+        if (stop) {
+          const dispose = stop;
+          stop = null;
+          dispose();
+        }
+      };
+    },
+  };
+  const remote = {
+    $on: on,
+    $stream(options) {
+      if (mcpWatchState.throwOnStream) throw new Error('passive client');
+      const controller = new AbortController();
+      const queue = [];
+      let wake = null;
+      let closed = false;
+      mcpWatchState.activeStreams += 1;
+      mcpWatchState.openCalls += 1;
+      const iterable = options.open(controller.signal);
+      if (iterable && typeof iterable[Symbol.asyncIterator] !== 'function') throw new Error('expected async iterable');
+      const push = (value) => {
+        if (closed) return;
+        queue.push(value);
+        if (wake) {
+          const resolve = wake;
+          wake = null;
+          resolve();
+        }
+      };
+      mcpWatchState.push = push;
+      const stream = {
+        signal: controller.signal,
+        async *[Symbol.asyncIterator]() {
+          while (!controller.signal.aborted) {
+            if (!queue.length) await new Promise((resolve) => { wake = resolve; });
+            if (controller.signal.aborted) return;
+            const value = queue.shift();
+            yield { value, accept() {} };
+          }
+        },
+        async dispose() {
+          if (closed) return;
+          closed = true;
+          controller.abort();
+          mcpWatchState.activeStreams -= 1;
+          if (mcpWatchState.push === push) mcpWatchState.push = null;
+          if (wake) {
+            const resolve = wake;
+            wake = null;
+            resolve();
+          }
+        },
+      };
+      return stream;
+    },
+  };
   return {
     layout,
+    on,
+    inject(names, setup) {
+      const key = names.join(',');
+      if (key === 'remote') {
+        setup({ remote });
+        return { dispose() {} };
+      }
+      if (key === 'remote,remote.mcpManager,remoteAccess') {
+        mcpWatchState.activeScopes += 1;
+        const stop = setup({
+          remote: {
+            ...remote,
+            mcpManager: {
+              async *watch(signal) {
+                if (signal.aborted) return;
+              },
+            },
+          },
+          remoteAccess,
+        });
+        let disposed = false;
+        return {
+          dispose() {
+            if (disposed) return;
+            disposed = true;
+            mcpWatchState.activeScopes -= 1;
+            if (typeof stop === 'function') stop();
+          },
+        };
+      }
+      throw new Error('unexpected optional services: ' + key);
+    },
     get(name) { return name === 'layout' ? layout : undefined; },
     effect(fn, label) {
       const cleanup = fn();
@@ -1006,7 +1135,8 @@ check('search: a group switch still changes every tool in the group', () => {
   if (!texts().includes('整组开关作用于全组')) throw new Error('operation scope is not explained');
 });
 const readsBeforeReturn = fetchCalls.filter((call) => String(call.url).endsWith('/inventory')).length;
-click(nodesBy((node) => node.type === 'button' && node.children.includes('返回会话'))[0]);
+const backButton = () => nodesBy(node => node.type === 'button' && node.props['aria-label'] === '返回会话')[0];
+click(backButton());
 await mountInventory(currentInventory);
 check('navigation: returning to the conversation and reopening keeps the draft and search', () => {
   if (panelSelections.at(-1) !== null) throw new Error('return did not select the conversation');
@@ -1022,7 +1152,7 @@ let releaseSave;
 saveGate = new Promise((resolve) => { releaseSave = resolve; });
 click(currentSaveButton());
 await settle();
-click(nodesBy((node) => node.type === 'button' && node.children.includes('返回会话'))[0]);
+click(backButton());
 await mountInventory(currentInventory);
 check('navigation: reopening during a save keeps the pending request locked', () => {
   const saving = currentSaveButton();
@@ -1057,7 +1187,7 @@ renderOnce();
 saveGate = new Promise((resolve) => { releaseSave = resolve; });
 click(currentSaveButton());
 await settle();
-click(nodesBy((node) => node.type === 'button' && node.children.includes('返回会话'))[0]);
+click(backButton());
 for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
 hookSlots.length = 0;
 releaseSave();
@@ -1160,6 +1290,10 @@ const dormantConfig = Host.normalizeConfig({
 });
 const buttonWith = (label) => nodesBy(node => node.type === 'button' && node.children.includes(label))[0];
 const unmatched = () => nodesBy(node => hasClass(node, 'tx-inactiveRow'));
+const changes = () => hostEvents.get('plugin-manager/changed')();
+const settingsChanged = namespace => hostEvents.get('settings/document-updated')(namespace);
+const reconnected = () => hostEvents.get('connection/reset')();
+const readsSince = start => fetchCalls.slice(start).filter(call => call.url.endsWith('/inventory')).length;
 const withoutNotes = Object.fromEntries(Object.entries(automaticCatalogs).map(([id, catalog]) =>
   [id, catalog.filter(tool => tool.provider?.plugin !== '@vendor/notes')]));
 const allRegistered = await automaticInventory({
@@ -1226,9 +1360,305 @@ await mountInventory({ ...removed, roles: removed.roles.map(role => ({ ...role, 
 check('recovery: incomplete catalogs do not offer cleanup', () => {
   if (unmatched().length) throw new Error('fallback catalog mistaken for an uninstall');
 });
+const mixedConfig = Host.normalizeConfig({
+  discovery: true,
+  sources: { custom: { match: ['task_*'] } },
+  roles: { reviewer: {
+    groups: {
+      '@plugin/@vendor/tasks': 'off', '@plugin/@vendor/other': 'off', '@plugin/@deepseek-ai/dsh-tool-files': 'off',
+      '@plugin/@vendor/disabled': 'off', '@unknown': 'off',
+      '@mcp/paused': 'off', '@mcp/idle__server': 'off', '@mcp/scoped': 'off', '@mcp/removed': 'off', custom: 'off',
+    },
+    tools: {
+      task_read: 'on', global_only: 'off', scoped_only: 'off', mcp__paused__list: 'on', mcp__idle__server__list: 'on',
+      mcp__scoped__delayed: 'off', mcp__idle__server2__list: 'off', missing: 'off',
+    },
+  } },
+});
+const mixedCatalog = await Host.buildInventory({
+  tools: {
+    exposureBundleNames: new Set(['@vendor/disabled']),
+    toolCatalog: () => [{ name: 'global_only', provider: { plugin: '@deepseek-ai/dsh-tool-files', official: true } }],
+    inspectPreset: async (_presets, id) => id === 'reviewer'
+      ? { rootRestricted: true, completePrompt: true, catalog: [{ name: 'task_read', provider: { plugin: '@vendor/tasks' } }] }
+      : { catalog: [{ name: 'scoped_only', provider: { plugin: '@vendor/other' } }], scopedServers: ['scoped'] },
+  },
+  get(key) {
+    if (key === 'agentPresets') return { list: () => [{ id: 'reviewer', order: 1 }, { id: 'other', order: 2 }] };
+    if (key === 'mcpManager') return { list: () => [
+      { name: 'idle__server', status: { state: 'disconnected' } },
+      { name: 'paused', status: { state: 'disabled' } },
+      { name: 'removed', configured: false },
+    ] };
+    if (key === 'configEditor') return { edit() {}, entries: () => [{ options: { id: Host.ROW_ID } }] };
+  },
+}, mixedConfig, { compact: true });
+await mountInventory(mixedCatalog);
+check('recovery: cleanup ignores regrouping, scoped tools, root restrictions and known MCP namespaces', () => {
+  if (unmatched().length !== 3 || groupNames().join(',') !== 'custom') throw new Error('wrong cleanup or preview');
+  if (!namedSwitch('custom ·')?.props['aria-checked'] || texts().includes('global_only')) throw new Error('restricted preview changed');
+  click(buttonWith('从草稿移除全部未匹配规则'));
+  renderOnce();
+  const { groups, tools } = componentProps.memory.snapshot.draft.roles.reviewer;
+  if (groups['@mcp/removed'] || tools.missing || tools.mcp__idle__server2__list) throw new Error('actually absent rules retained');
+  if (Object.keys(groups).length !== 9 || Object.keys(tools).length !== 6 || unmatched().length) throw new Error('valid rules pruned');
+  click(buttonWith('放弃修改'));
+  renderOnce();
+  click(namedSwitch('按提供插件自动分组'));
+  renderOnce();
+  if (unmatched().length !== 2 || currentSaveButton().props.disabled || groupNames().length) throw new Error('manual mode suggested removing known rules');
+  click(buttonWith('放弃修改'));
+  renderOnce();
+});
+componentProps.memory.snapshot = null;
 await mountInventory({ ...removed, editable: false, readonlyReason: 'interactive_required' });
 check('recovery: API-only clients see a sign-in hint and cannot edit', () => {
   if (!texts().some(item => item.includes('登录 DSH 网页端')) || !buttonWith('移除规则').props.disabled) throw new Error('missing read-only state');
+  if (!buttonWith('重置配置').props.disabled) throw new Error('reset available in read-only mode');
+});
+
+const legacyConfig = Host.normalizeConfig({
+  unlisted: 'closed',
+  sources: {
+    icp: { label: 'ICP 备案', match: ['icp_*'] },
+    hdc: { label: '鸿蒙设备与 DevEco', match: ['hdc_*'] },
+  },
+  roles: { 'asset-expert': { mode: 'allow', groups: { icp: 'on' } }, reviewer: { mode: 'allow', tools: { read: 'off' } } },
+});
+const legacyInventory = await automaticInventory(automaticCatalogs, legacyConfig);
+await mountInventory(legacyInventory);
+const resetButton = () => buttonWith('重置配置');
+const warnings = () => nodesBy(node => hasClass(node, 'tx-warnList'));
+const writesSince = index => fetchCalls.slice(index).filter(call => call.init.method === 'POST');
+const beforeReset = fetchCalls.length;
+click(buttonWith('重新扫描'));
+await settle();
+check('recovery: rescan quietly retains unmatched groups and missing presets outside the active list', () => {
+  if (!currentSaveButton().props.disabled || resetButton().props.disabled) throw new Error('reset must work without draft edits');
+  if (warnings().length || groupNames().length || texts().includes('asset-expert')) throw new Error('inactive configuration shown');
+  if (nodesBy(node => hasClass(node, 'tx-statValue'))[2].children[0] !== '0') throw new Error('empty groups counted');
+  click(buttonWith('管理工具组'));
+  renderOnce();
+  if (nodesBy(node => hasClass(node, 'tx-manageRow')).length !== 2) throw new Error('retained groups are not editable');
+});
+click(namedSwitch('按提供插件自动分组'));
+renderOnce();
+currentInventory = await automaticInventory({
+  ...automaticCatalogs, 'asset-expert': [{ name: 'icp_lookup' }, { name: 'hdc_read' }],
+}, legacyConfig);
+windowListeners.get('focus')();
+await settle();
+click(nodesBy(node => hasClass(node, 'tx-roleCard')).at(-1));
+renderOnce();
+check('recovery: restored role and tools use the preserved whitelist without losing pending edits', () => {
+  if (!namedSwitch('ICP 备案 ·')?.props['aria-checked'] || namedSwitch('鸿蒙设备与 DevEco ·')?.props['aria-checked'] !== false
+    || !texts().includes('有未保存的修改') || warnings().length) throw new Error('returning role lost its rules');
+});
+currentInventory = legacyInventory;
+windowListeners.get('focus')();
+await settle();
+check('recovery: uninstall removes the restored role and empty groups from view without writes', () => {
+  if (texts().includes('asset-expert') || groupNames().includes('ICP 备案') || warnings().length || writesSince(beforeReset).length) {
+    throw new Error('uninstall caused noise or changed persisted configuration');
+  }
+});
+const previousDraft = componentProps.memory.snapshot.draft;
+let resetQuestion;
+window.confirm = question => { resetQuestion = question; return false; };
+click(resetButton());
+await settle();
+check('reset: cancel preserves unsaved edits and does not write', () => {
+  if (!resetQuestion.includes('全部角色规则') || !resetQuestion.includes('未保存') || !resetQuestion.includes('已有会话')) {
+    throw new Error('missing confirmation scope');
+  }
+  if (writesSince(beforeReset).length || componentProps.memory.snapshot.draft !== previousDraft) throw new Error('cancel changed settings');
+});
+window.confirm = () => true;
+saveResult = { status: 409, body: { ok: false, code: 'config_conflict', error: 'conflict' } };
+click(resetButton());
+await settle();
+check('reset: a conflict keeps the draft, original baseline and version', () => {
+  const state = componentProps.memory.snapshot;
+  if (!state.dirty || state.draft !== previousDraft || state.configVersion !== legacyInventory.configVersion
+    || !state.baseline.roles['asset-expert'] || !texts().some(text => text.includes('配置已在别处更新'))) throw new Error('lost conflicting draft');
+});
+const beforeConfirm = fetchCalls.length;
+saveResult = { status: 200, body: { ok: true, saved: true, configVersion: startingInventory.configVersion } };
+saveGate = new Promise(resolve => { releaseSave = resolve; });
+click(resetButton());
+click(resetButton());
+await settle();
+click(backButton());
+await mountInventory(legacyInventory);
+check('reset: confirmation submits only the revision once and stays locked across navigation', () => {
+  const writes = writesSince(beforeConfirm);
+  if (writes.length !== 1 || !writes[0].url.endsWith('/reset-config')
+    || writes[0].init.body !== JSON.stringify({ configVersion: legacyInventory.configVersion })) throw new Error('wrong reset request');
+  if (!resetButton().props.disabled || !resetButton().props['aria-busy'] || !currentSaveButton().props.disabled
+    || !buttonWith('重新扫描').props.disabled) throw new Error('pending reset unlocked');
+});
+releaseSave();
+saveGate = null;
+await settle();
+saveResult = null;
+click(buttonWith('重新扫描'));
+await settle();
+check('reset: a stale response cannot restore old rules or the discarded draft', () => {
+  const state = componentProps.memory.snapshot;
+  if (!componentProps.memory.awaitingSnapshot || state.dirty || !state.draft.discovery || state.draft.unlisted !== 'open'
+    || Object.keys(state.draft.sources).length || Object.keys(state.draft.roles).length) throw new Error('reset rolled back');
+});
+currentInventory = startingInventory;
+await settleLong(960);
+check('reset: automatic readback confirms the defaults and keeps the page clean', () => {
+  if (componentProps.memory.awaitingSnapshot || warnings().length || !currentSaveButton().props.disabled
+    || !buttonWith('放弃修改').props.disabled || !namedSwitch('DSH 基础工具 ·')?.props['aria-checked']) throw new Error('stale UI after reset');
+});
+componentProps.memory.snapshot = null;
+const onlyResearcher = await automaticInventory({ researcher: automaticCatalogs.researcher }, dormantConfig);
+await mountInventory(allRegistered);
+click(namedSwitch('DSH 基础工具 ·'));
+renderOnce();
+roleSearchInput().props.onChange({ target: { value: 'reviewer' } });
+renderOnce();
+const eventStart = fetchCalls.length;
+settingsChanged('unrelated');
+await settleLong(320);
+check('events: unrelated settings do not trigger a catalog read', () => {
+  if (readsSince(eventStart)) throw new Error('unexpected refresh');
+});
+currentInventory = onlyResearcher;
+changes();
+changes();
+settingsChanged('agent-preset-registry');
+await settleLong(320);
+check('events: a burst triggers one read and the editor never moves to another role on uninstall', () => {
+  if (readsSince(eventStart) !== 1 || writesSince(eventStart).length) throw new Error('unexpected network activity');
+  if (nodesBy(node => hasClass(node, 'tx-policyCard')).length || groupNames().length || warnings().length) {
+    throw new Error('a different role became editable');
+  }
+  if (componentProps.memory.snapshot.draft.roles.reviewer.groups['@official/core'] !== 'off') throw new Error('edited role lost');
+});
+currentInventory = allRegistered;
+reconnected();
+await settleLong(320);
+check('events: reconnect restores the same role, filters and unsaved overrides', () => {
+  if (namedSwitch('DSH 基础工具 ·')?.props['aria-checked'] !== false || currentSaveButton().props.disabled
+    || roleSearchInput().props.value !== 'reviewer' || writesSince(eventStart).length) throw new Error('could not resume the role');
+});
+inventoryGate = new Promise(resolve => { releaseInventory = resolve; });
+click(buttonWith('重新扫描'));
+await settle();
+currentInventory = removed;
+settingsChanged('agent-preset-registry');
+await settleLong(320);
+inventoryGate = null;
+releaseInventory(allRegistered);
+await settle();
+check('events: an event during a foreground scan is applied once after the scan finishes', () => {
+  if (readsSince(eventStart) !== 4 || unmatched().length !== 3 || currentSaveButton().props.disabled) throw new Error('lost queued refresh');
+});
+changes();
+for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
+changes();
+await settleLong(320);
+check('events: a closed panel cancels pending work and ignores later changes', () => {
+  if (componentProps.memory.scheduleRefresh || readsSince(eventStart) !== 4 || writesSince(eventStart).length) throw new Error('background activity after unmount');
+});
+const watchStart = fetchCalls.length;
+const opensBeforeWatch = mcpWatchState.openCalls;
+mcpWatchState.setAccess(false);
+componentProps.memory.snapshot = null;
+currentInventory = allRegistered;
+await mountInventory(allRegistered);
+check('watchServers: denied access opens no stream and does not refresh', () => {
+  if (mcpWatchState.activeScopes !== 1 || mcpWatchState.openCalls !== opensBeforeWatch || mcpWatchState.activeStreams !== 0) {
+    throw new Error('stream opened without access');
+  }
+  if (readsSince(watchStart) !== 1) throw new Error('unexpected read while denied');
+});
+mcpWatchState.setAccess(true);
+await settle();
+mcpWatchState.emit([{ name: 'alpha', configured: true, status: { state: 'connected', toolCount: 2, connectedAt: 100 } }]);
+await settleLong(320);
+check('watchServers: initial snapshot sets baseline without an extra inventory fetch', () => {
+  if (mcpWatchState.activeStreams !== 1 || readsSince(watchStart) !== 1) throw new Error('initial snapshot triggered refresh');
+});
+mcpWatchState.emit([{ name: 'alpha', configured: true, status: { state: 'connected', toolCount: 2, connectedAt: 100, attempt: 3, nextRetryAtMs: 999 } }]);
+await settleLong(320);
+check('watchServers: reconnect retry noise does not trigger a refresh', () => {
+  if (readsSince(watchStart) !== 1) throw new Error('retry noise triggered refresh');
+});
+mcpWatchState.emit([{ name: 'alpha', configured: true, status: { state: 'connected', toolCount: 3, connectedAt: 100 } }]);
+await settleLong(320);
+check('watchServers: toolCount change triggers a background refresh', () => {
+  if (readsSince(watchStart) !== 2) throw new Error('toolCount change did not refresh');
+});
+mcpWatchState.emit([{ name: 'alpha', configured: true, status: { state: 'connected', toolCount: 3, connectedAt: 200 } }]);
+mcpWatchState.emit([{ name: 'beta', configured: true, status: { state: 'connecting', attempt: 0 } }]);
+await settleLong(320);
+check('watchServers: connectedAt and server list changes coalesce into one refresh', () => {
+  if (readsSince(watchStart) !== 3) throw new Error('coalesced MCP updates did not refresh once');
+});
+mcpWatchState.setAccess(false);
+await settle();
+check('watchServers: revoking access disposes the active stream', () => {
+  if (mcpWatchState.activeStreams !== 0) throw new Error('stream remained open after access revoked');
+});
+mcpWatchState.setAccess(true);
+await settle();
+mcpWatchState.emit([{ name: 'alpha', configured: true, status: { state: 'disabled' } }]);
+await settleLong(320);
+check('watchServers: re-granting access diffs against the previous snapshot', () => {
+  if (readsSince(watchStart) !== 4) throw new Error('state change across revoke/re-grant did not refresh');
+});
+for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
+await settle();
+check('watchServers: closing the panel disposes the injected scope and stream', () => {
+  if (mcpWatchState.activeScopes !== 0 || mcpWatchState.activeStreams !== 0 || mcpWatchState.accessListeners.size !== 0) {
+    throw new Error('MCP watch leaked after panel close');
+  }
+});
+mcpWatchState.throwOnStream = true;
+await mountInventory(allRegistered);
+await settle();
+check('watchServers: passive client where $stream throws still supports manual rescan', () => {
+  if (mcpWatchState.activeStreams !== 0) throw new Error('unexpected open stream');
+});
+const manualBefore = fetchCalls.length;
+click(buttonWith('重新扫描'));
+await settle();
+check('watchServers: manual rescan works after $stream failure', () => {
+  if (readsSince(manualBefore) !== 1) throw new Error('manual rescan failed');
+});
+for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
+mcpWatchState.throwOnStream = false;
+mcpWatchState.setAccess(false);
+componentProps.memory.snapshot = null;
+await mountInventory(legacyInventory);
+click(buttonWith('管理工具组'));
+renderOnce();
+click(buttonWith('添加工具组'));
+renderOnce();
+const addIdInput = () => nodesBy(node => node.type === 'input' && node.props.placeholder === 'my-group')[0];
+addIdInput().props.onChange({ target: { value: 'unfinished' } });
+renderOnce();
+click(buttonWith('重新扫描'));
+await settle();
+check('forms: scanning without a policy edit preserves partially typed group details', () => {
+  if (addIdInput()?.props.value !== 'unfinished' || !currentSaveButton().props.disabled) throw new Error('form discarded or applied');
+});
+click(backButton());
+await mountInventory(legacyInventory);
+check('forms: reopening restores the form without editing the saved rules', () => {
+  if (addIdInput()?.props.value !== 'unfinished' || !currentSaveButton().props.disabled) throw new Error('form lost on navigation');
+});
+currentInventory = { ...legacyInventory, configVersion: 'b'.repeat(64) };
+settingsChanged('ui-settings');
+await settleLong(320);
+check('forms: a conflicting external change never overwrites work in progress', () => {
+  if (addIdInput()?.props.value !== 'unfinished' || !texts().some(text => text.includes('配置已在别处更新'))
+    || componentProps.memory.snapshot.configVersion !== legacyInventory.configVersion) throw new Error('unsubmitted input lost');
 });
 componentProps.memory.snapshot = null;
 const cuaPackage = '@deepseek-ai/dsh-cua-bundle';
@@ -1368,6 +1798,10 @@ for (const cleanup of cleanups.toReversed()) cleanup();
 check('disposal: unloading closes the owned panel and removes navigation listeners', () => {
   if (activePanelId !== null) throw new Error('unloading left a blank active panel');
   if (windowListeners.size !== 0) throw new Error('navigation listeners leaked');
+  if (hostEvents.size !== 0) throw new Error('Host notifications leaked');
+  if (mcpWatchState.activeScopes !== 0 || mcpWatchState.activeStreams !== 0 || mcpWatchState.accessListeners.size !== 0) {
+    throw new Error('MCP status watchers leaked');
+  }
 });
 
 /* ---------------------------- result ---------------------------- */
