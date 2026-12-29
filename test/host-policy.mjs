@@ -1435,10 +1435,59 @@ check('discoverMcpServers: manager、config 行与工具目录三来源合并', 
   eq(T.discoverMcpServers({ get: () => undefined }, []), [], 'no sources means no servers');
 });
 
+check('discoverMcpServers: reads global mcpResources servers and records failures', () => {
+  const disabled = new Set();
+  const ctx = {
+    get(name) {
+      if (name === 'configEditor') return {
+        entries: () => [{ options: { name: '@deepseek-ai/dsh-mcp-client', disabled: true, config: { serverName: 'disabled' } } }],
+      };
+      if (name === 'mcpResources') return {
+        layers: { global: { servers: new Map([['global-res', {}], ['bad name!', {}], ['disabled', {}]]) } },
+      };
+      return undefined;
+    },
+  };
+  eq(T.discoverMcpServers(ctx, [], [], disabled), ['disabled', 'global-res'], 'global resource servers discovered');
+  eq([...disabled], [], 'live global resource server overrides disabled entry');
+  const failures = [];
+  const brokenCtx = {
+    get(name) {
+      if (name === 'mcpResources') return {
+        layers: { global: { servers: { keys() { throw new Error('boom'); } } } },
+      };
+      return undefined;
+    },
+  };
+  eq(T.discoverMcpServers(brokenCtx, [], failures), [], 'throwing resource layer degrades safely');
+  eq(failures.length, 1, 'failure recorded');
+});
+
+check('discoverMcpServers: a failed resource-layer read keeps discoveries from other sources', () => {
+  const unavailable = () => { throw new Error('resource layer unavailable'); };
+  for (const resources of [
+    unavailable,
+    () => ({ get layers() { return unavailable(); } }),
+    () => ({ layers: { get global() { return unavailable(); } } }),
+    () => ({ layers: { global: { get servers() { return unavailable(); } } } }),
+    () => ({ layers: { global: { servers: { get keys() { return unavailable(); } } } } }),
+  ]) {
+    const ctx = {
+      get(name) {
+        if (name === 'mcpResources') return resources();
+        if (name === 'mcpManager') return { list: () => [{ name: 'managed' }] };
+      },
+    };
+    const errors = [];
+    eq(T.discoverMcpServers(ctx, [MCP_CATALOG], errors), ['ida', 'managed'], 'other sources preserved');
+    eq(errors.length, 1, 'incomplete inventory must pause cleanup');
+  }
+});
+
 const mcpRecovery = T.normalizeConfig({
   roles: { writer: { mode: 'allow', groups: { '@mcp/reports': 'on' }, tools: { mcp__reports__write: 'off' } } },
 });
-const mcpInventory = (list, entries = () => []) => T.buildInventory({
+const mcpInventory = (list, entries = () => [], resources) => T.buildInventory({
   tools: {
     toolCatalog: () => [{ name: 'mcp__active__read', provider: { plugin: '@deepseek-ai/dsh-mcp-client', mcpServer: 'active' } }],
     presetToolCatalog() { return this.toolCatalog(); },
@@ -1446,6 +1495,7 @@ const mcpInventory = (list, entries = () => []) => T.buildInventory({
   get(key) {
     if (key === 'configEditor') return { entries };
     if (key === 'mcpManager') return { list };
+    if (key === 'mcpResources') return resources;
     if (key === 'agentPresets') return { list: () => [{ id: 'writer' }] };
   },
 }, mcpRecovery);
@@ -1469,9 +1519,14 @@ check('inventory: disabled MCP servers stay dormant until re-enabled, unlike liv
   eq(resumedInventory.roles[0].tools, { mcp__reports__write: 'off' }, 'tool override retained');
   eq(resumedInventory.roles[0].groups, { '@mcp/reports': 'on' }, 'server rule retained');
 });
-for (const partial of [await mcpInventory(() => null), await mcpInventory(() => [], () => null)]) {
-  check('inventory: a malformed server or configuration list suspends cleanup', () => {
+for (const partial of [
+  await mcpInventory(() => null),
+  await mcpInventory(() => [], () => null),
+  await mcpInventory(() => [], undefined, { get layers() { throw new Error('resource layer unavailable'); } }),
+]) {
+  check('inventory: an incomplete MCP source suspends cleanup', () => {
     eq(partial.roles[0].catalogComplete, false, 'partial list');
+    eq(partial.mcpServers.map(server => server.name), ['active'], 'the known server remains visible');
     ok(partial.diagnostics.some(item => item.text.includes('MCP')), 'incomplete scan diagnostic');
     eq(partial.roles[0].tools, mcpRecovery.roles.writer.tools, 'preserved tool override');
   });

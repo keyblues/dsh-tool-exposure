@@ -594,6 +594,21 @@ try {
       const denied = renderPrompt(await assembleStep());
       assert.ok(!denied.includes('### MCP server:'), 'server descriptions dropped: ' + JSON.stringify(denied));
       assert.ok(!denied.includes('## MCP resource servers'), 'server-name listing dropped');
+      // No manager row, server-specific tool, or instructions accompany this global provider.
+      const removeOnlyGlobal = registerResource(promptRoot, 'only-global', 'Global resource fixture');
+      try {
+        assert.ok(Host.discoverMcpServers(promptRoot).includes('only-global'));
+        const rule = Host.normalizeConfig({ roles: { reviewer: { groups: { '@mcp/only-global': 'off' } } } });
+        Host.applyAgentPolicy(promptRoot, mcpAgent, rule, { force: true });
+        const listed = renderPrompt(await assembleStep());
+        assert.ok(listed.includes('["ida","yakit"]') && !listed.includes('only-global'));
+        assert.equal(Host.liftAllRestrictions(promptRoot), 1);
+        assert.ok(renderPrompt(await assembleStep()).includes('only-global'));
+      } finally {
+        await removeOnlyGlobal();
+      }
+      assert.ok(!Host.discoverMcpServers(promptRoot).includes('only-global'));
+      console.log('PASS registry: global resource-only providers follow registration, policy and disposal');
       const allowIda = Host.normalizeConfig({
         roles: { reviewer: { mode: 'open', groups: { '@mcp/ida': 'on', '@mcp/yakit': 'off' } } },
       });
