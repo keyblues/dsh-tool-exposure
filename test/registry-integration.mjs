@@ -639,6 +639,22 @@ try {
         await commit();
         assert.deepEqual(active(), expected);
         console.log('PASS registry: persistent prompt state retires hidden instructions once and restores them on re-enable');
+        const retirement = 'The upstream library instructions were withdrawn.';
+        const removeLibrarySection = promptService.section({
+          name: 'mcp:upstream', order: promptOrder, interpolate: false, text: 'Library help.', retirement,
+        });
+        await commit();
+        assert.ok(active().includes('mcp:upstream'));
+        await removeLibrarySection();
+        const withoutLibrary = Host.normalizeConfig({
+          roles: { reviewer: { groups: { '@mcp/yakit': 'off', '@mcp/upstream': 'off' } } },
+        });
+        Host.applyAgentPolicy(promptRoot, mcpAgent, withoutLibrary, { force: true });
+        assert.ok(JSON.stringify(await commit()).includes(retirement), 'keep the provider retirement text');
+        assert.deepEqual(active(), expected);
+        assert.deepEqual(await commit(), [], 'no duplicate retirement');
+        Host.applyAgentPolicy(promptRoot, mcpAgent, allowIda, { force: true });
+        console.log('PASS registry: the upstream retirement is admitted exactly once');
         // Detach a live preset without disposing it, then restore the
         // committed session in a new owner without the old registrations.
         const oldKey = {};

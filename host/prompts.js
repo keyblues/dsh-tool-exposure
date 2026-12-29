@@ -216,7 +216,7 @@ function filterMcpPresentation(assembly, view, context, origins, incremental = f
     });
   }
   for (const section of assembly.sections) {
-    if (!isObject(section)) {
+    if (!isObject(section) || section.retire === true) {
       sections.push(section);
       continue;
     }

@@ -1626,6 +1626,22 @@ check('session search and CUA guidance follow the captured native or PTC step', 
   eq(restored.sections.filter(s => s.retire).map(s => s.name), [search.name, cua.name], 'retire detached guidance only');
 });
 
+check('filterMcpPresentation: preserves upstream retire sections verbatim', () => {
+  const retired = {
+    name: 'computer-use:dsh-cua', order: 10, retire: true, interpolate: false,
+    text: 'The CUA instructions no longer apply.',
+  };
+  const other = { name: 'project', text: 'Keep me.' };
+  const assembly = { sections: [retired, other] };
+  const view = makeView();
+  view.hideCuaPrompt = true;
+  ok(T.filterMcpPresentation(assembly, view) === assembly, 'non-incremental keeps upstream retire section');
+  ok(
+    T.filterMcpPresentation(assembly, view, undefined, undefined, true, [{ name: 'computer-use:dsh-cua', text: 'old' }]) === assembly,
+    'incremental keeps upstream retire text without duplicating',
+  );
+});
+
 check('filterMcpPresentation: non-Error admission failures stay fail-closed', () => {
   const context = { toolStep: { get declarations() { throw null; } } };
   const assembly = { sections: [{ name: 'mcp:ida', text: '### MCP server: ida' }] };
