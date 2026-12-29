@@ -155,6 +155,23 @@ try {
       return { id };
     },
   };
+  function checkCuaVisibility(agent, hidden, message, failLookup = false) {
+    const original = presets.composedPreset;
+    let reads = 0;
+    presets.composedPreset = ctx => {
+      if (scopeOf(ctx) === agent) {
+        reads++;
+        if (failLookup) throw new Error('preset temporarily unavailable');
+      }
+      return original(ctx);
+    };
+    try {
+      assert.equal(Host.shouldHideCuaForScope(root, agent), hidden, message);
+      assert.equal(reads, 1, message + ' (one policy refresh)');
+    } finally {
+      presets.composedPreset = original;
+    }
+  }
   root.provide('agentPresets', presets);
   const policyConfig = Host.normalizeConfig({
     roles: { reviewer: { mode: 'open', groups: { '@official': 'off' } } },
@@ -241,6 +258,45 @@ try {
         await removeProgram();
         await local.dispose();
       }
+      const cuaHiddenPreset = newScope();
+      const cuaOpenPreset = newScope();
+      presetIds.set(cuaHiddenPreset.key, 'cuaHidden');
+      presetIds.set(cuaOpenPreset.key, 'cuaOpen');
+      const { agent: switchAgent, binding: switchBinding } = openAgent(cuaHiddenPreset.key);
+      const switchProgram = new PtcToolRegistry(switchAgent.ctx, { name: 'cua_run_code', runtime: { language: 'typescript' } });
+      const removeSwitchProgram = switchAgent.ctx.tools.include(switchProgram);
+      try {
+        const switchConfig = Host.normalizeConfig({
+          roles: {
+            cuaHidden: { mode: 'open', groups: { '@plugin/@deepseek-ai/dsh-cua-bundle': 'off' } },
+            cuaOpen: { mode: 'open' },
+          },
+        });
+        Host.applyAgentPolicy(root, switchAgent, switchConfig, { force: true });
+        checkCuaVisibility(switchAgent, true, 'initially hidden role hides CUA skill');
+        switchBinding.rebind(cuaOpenPreset.key);
+        checkCuaVisibility(switchAgent, true, 'failed refresh retains the previous hidden policy', true);
+        checkCuaVisibility(switchAgent, false, 'switching to open role refreshes CUA skill immediately');
+        checkCuaVisibility(switchAgent, false, 'failed refresh still checks the root under the applied open policy', true);
+        const unsetFailing = switchAgent.ctx.tools.setRoot({
+          include: () => () => {}, getAll: () => [], get() { throw new Error('root unavailable'); },
+        });
+        try {
+          checkCuaVisibility(switchAgent, true, 'a failing native root cannot advertise CUA');
+          checkCuaVisibility(switchAgent, true, 'failed refresh cannot bypass the current root', true);
+          assert.throws(() => tools.get('cua_run_code', switchAgent), /root unavailable/);
+        } finally {
+          await unsetFailing();
+        }
+        checkCuaVisibility(switchAgent, true, 'an unloaded root cannot advertise CUA');
+        switchBinding.rebind(cuaHiddenPreset.key);
+        checkCuaVisibility(switchAgent, true, 'switching back to hidden role hides CUA skill immediately');
+        console.log('PASS registry: shouldHideCuaForScope refreshes policy on role switch without tools/change');
+      } finally {
+        const switchIdx = liveAgents.indexOf(switchAgent);
+        if (switchIdx >= 0) liveAgents.splice(switchIdx, 1);
+        await removeSwitchProgram();
+      }
       const { agent: ptcAgent } = openAgent(presetA.key);
       const ptc = new PtcToolRegistry(ptcAgent.ctx, { name: 'run_code', runtime: { language: 'typescript' } });
       const unset = ptcAgent.ctx.tools.setRoot(ptc);
@@ -259,7 +315,16 @@ try {
         if (tools.getRegistration) assert.equal(tools.getRegistration('cua', ptcAgent), undefined);
         Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig({}), { force: true });
         assert.ok(ptc.bindings(ptcAgent, capture()).some(tool => tool.name === 'cua'));
-        assert.equal(Host.shouldHideCuaForScope(root, ptcAgent), false, 'PTC CUA bindings retain their skill');
+        checkCuaVisibility(ptcAgent, false, 'PTC CUA bindings retain their skill');
+        checkCuaVisibility(ptcAgent, false, 'PTC checks the applied policy when refresh fails', true);
+        const bindings = ptc.bindings;
+        try {
+          ptc.bindings = () => { throw new Error('bindings unavailable'); };
+          checkCuaVisibility(ptcAgent, true, 'a failing PTC root cannot advertise CUA');
+          checkCuaVisibility(ptcAgent, true, 'preset outage cannot bypass a failing PTC root', true);
+        } finally {
+          ptc.bindings = bindings;
+        }
         if (tools.getRegistration) {
           assert.equal(tools.getRegistration('cua', ptcAgent)?.name, 'cua');
           assert.equal(tools.get('cua', ptcAgent), undefined, 'PTC bindings are not direct calls');
@@ -1087,9 +1152,28 @@ try {
           assert.deepEqual((await skills.list({ scope: mcpAgent })).map(s => s.name), ['other-skill']);
           assert.equal(await skills.get('computer-use', { scope: mcpAgent }), undefined);
           assert.equal((await skills.get('other-skill', { scope: mcpAgent }))?.name, 'other-skill');
+          skillPresetMap.set(mcpAgent, 'openRole');
+          assert.ok((await skills.list({ scope: mcpAgent })).some(skill => skill.name === 'computer-use'));
+          skillPresetMap.set(mcpAgent, 'reviewer');
+          assert.equal(await skills.get('computer-use', { scope: mcpAgent }), undefined);
+          console.log('PASS registry: list and get pick up a role change before the next tool capture');
 
           assert.deepEqual((await skills.list({ scope: openAgent })).map(s => s.name), ['computer-use', 'other-skill']);
           assert.equal((await skills.get('computer-use', { scope: openAgent }))?.provider, 'dsh-cua');
+
+          const workingPresets = activePresetImpl;
+          activePresetImpl = { composedPreset() { throw new Error('preset temporarily unavailable'); } };
+          try {
+            assert.deepEqual((await skills.list({ scope: openAgent })).map(s => s.name), ['computer-use', 'other-skill']);
+            assert.equal((await skills.get('computer-use', { scope: openAgent }))?.provider, 'dsh-cua');
+            assert.deepEqual((await skills.list({ scope: mcpAgent })).map(s => s.name), ['other-skill']);
+            assert.equal(await skills.get('computer-use', { scope: mcpAgent }), undefined);
+            assert.equal((await skills.get('computer-use', { scope: projectAgent }))?.provider, 'filesystem');
+            assert.throws(() => promptTools.get('cua', openAgent), 'a normal tool query still requires fresh policy');
+          } finally {
+            activePresetImpl = workingPresets;
+          }
+          console.log('PASS registry: skill lookups tolerate preset outages without relaxing real tool resolution');
 
           const projectList = await skills.list({ scope: projectAgent });
           assert.deepEqual(projectList.map(s => s.name), ['computer-use', 'other-skill']);

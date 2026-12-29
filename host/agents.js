@@ -355,17 +355,30 @@ function shouldHideCuaForScope(ctx, scope) {
   const tools = optionalService(ctx, 'tools');
   const chain = tools?.scopeChainOf?.(scope) ?? (scope.ctx ? tools?.agentToolScopeChain?.(scope) : undefined) ?? [scope];
   for (const layer of chain) {
+    try {
+      tools?.beforeResolution?.(layer);
+    } catch {
+      // Only a previously applied policy can be used during a preset outage.
+      if (!readAgentState(layer, POLICY_VIEW)) return true;
+    }
     const view = readAgentState(layer, POLICY_VIEW);
     if (view === undefined) continue;
     if (view.hideCuaPrompt) return true;
-    // The skill catalog is built before ToolStep.capture(). A native root
-    // can exclude CUA independently of the role. PTC exposes it as a binding.
-    const root = tools?.selectExposureRoot?.(layer)?.registry;
-    if (!root || !view.visible.has(view.cuaTool)) return false;
-    if (typeof root.bindings === 'function') {
-      return !root.bindings(layer).some(tool => tool.name === view.cuaTool);
+    if (!view.visible.has(view.cuaTool) || !tools?.selectBaseRoot) return false;
+    try {
+      // Skills precede ToolStep.capture(). Use the host's root guard so both
+      // PTC bindings and native registrations use the policy refreshed above.
+      return tools.callRoot(() => {
+        const root = tools.selectBaseRoot(layer);
+        if (typeof root.bindings === 'function') {
+          return !root.bindings(layer).some(tool => tool.name === view.cuaTool);
+        }
+        return !tools.selectRoot(layer).get(view.cuaTool, layer);
+      });
+    } catch {
+      // An unavailable root must not expose CUA or break unrelated skills.
+      return true;
     }
-    return !tools.get(view.cuaTool, layer);
   }
   return false;
 }
