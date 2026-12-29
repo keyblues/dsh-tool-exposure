@@ -1238,10 +1238,10 @@ window.__ModuleLoader__.load({
               if (!matchesSavedConfig(payload, confirmation)) continue;
               if (memory) memory.awaitingSnapshot = null;
               setNotice((current) => current?.kind === 'rescanWaiting' ? null : current);
-              // 后台重扫期间用户又改了草稿：不能用服务端状态覆盖。
+              // 保存确认按规范化规则匹配，保护新输入则须比较原始草稿（含空格和分隔符）。
               if (draftRef.current === null) return;
               applyInventory(payload, { keepDraft: formRef.current
-                || stableSnapshot(serializeDraft(draftRef.current)) !== confirmation.snapshot });
+                || stableSnapshot(draftRef.current) !== confirmation.rawSnapshot });
               return;
             } catch {
               if (!stillCurrent()) return;
@@ -1653,7 +1653,8 @@ window.__ModuleLoader__.load({
         setBusy(action);
         setNotice(null);
         // Reset bypasses draft validation and never sends legacy rules to the host.
-        const postedDraft = reset ? draftFromInventory({ discovery: true }) : JSON.parse(JSON.stringify(draft));
+        const postedDraft = reset ? draftFromInventory({ discovery: true }) : JSON.parse(draftSnapshot);
+        const rawSnapshot = reset ? stableSnapshot(postedDraft) : draftSnapshot;
         const rules = serializeDraft(postedDraft);
         const snapshot = stableSnapshot(rules);
         const body = reset ? {} : rules;
@@ -1662,7 +1663,7 @@ window.__ModuleLoader__.load({
         const request = requestJson(route, { method: 'POST', body: JSON.stringify(body) }).then((payload) => {
           if (payload.saved !== true) throw new Error(typeof payload.error === 'string' && payload.error !== '' ? payload.error : t('saveFailedShort'));
           const version = typeof payload.configVersion === 'string' ? payload.configVersion : null;
-          const confirmation = { snapshot, version, baseVersion: configVersion };
+          const confirmation = { snapshot, rawSnapshot, version, baseVersion: configVersion };
           const notice = { tone: 'ok', text: reset ? t('resetConfigDone') : t('saved') };
           const resetSelection = activeRole?.id ?? roles[0]?.id ?? '';
           if (memory) memory.awaitingSnapshot = confirmation;
@@ -1671,7 +1672,7 @@ window.__ModuleLoader__.load({
             memory.snapshot = { ...memory.snapshot, draft: savedDraft, baseline: postedDraft, configVersion: version,
               ...(reset ? { selectedRole: resetSelection, roleQuery: '', toolQuery: '', visibility: 'all',
                 addForm: null, renameForm: null } : {}),
-              dirty: stableSnapshot(savedDraft) !== stableSnapshot(postedDraft), notice };
+              dirty: stableSnapshot(savedDraft) !== rawSnapshot, notice };
           }
           return { postedDraft, confirmation, notice, resetSelection };
         });
@@ -2503,7 +2504,7 @@ window.__ModuleLoader__.load({
                       h('input', {
                         className: 'tx-input',
                         type: 'text',
-                        value: groupLabel(id, source.label),
+                        value: source.label,
                         spellCheck: false,
                         disabled: locked,
                         placeholder: id,

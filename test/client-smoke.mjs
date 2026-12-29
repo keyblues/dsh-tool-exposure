@@ -1792,6 +1792,59 @@ check('MCP: deferred switches save using the public tool name', () => {
   const tools = lastSavedDraft().roles.reviewer.tools;
   if (tools[lookupName] !== undefined || tools.mcp__notes__status !== 'off') throw new Error('wrong saved exceptions');
 });
+
+/* ---------------- regression tests: labels, resetRole, renameForm, proto keys, addForm limits, bg rescan ---------------- */
+
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+inventoryShouldFail = false;
+saveResult = null;
+await mountInventory({ ...INVENTORY, configVersion: '1'.repeat(64) });
+click(buttonWith('管理工具组'));
+renderOnce();
+const fofaLabelInput = () => nodesBy(node => node.type === 'input' && node.props.placeholder === 'fofatoto')[0];
+check('manage groups: label input preserves trailing spaces and allows clearing', () => {
+  if (!fofaLabelInput()) throw new Error('fofatoto label input not found');
+  fofaLabelInput().props.onChange({ target: { value: 'My ' } });
+  renderOnce();
+  if (fofaLabelInput().props.value !== 'My ') throw new Error('trailing space was stripped');
+  fofaLabelInput().props.onChange({ target: { value: 'My Tools' } });
+  renderOnce();
+  if (fofaLabelInput().props.value !== 'My Tools') throw new Error('multi-word label lost');
+  fofaLabelInput().props.onChange({ target: { value: '' } });
+  renderOnce();
+  if (fofaLabelInput().props.value !== '') throw new Error('empty label snapped back to id');
+});
+click(currentSaveButton());
+await settle();
+check('manage groups: saving an empty label still falls back to the group id', () => {
+  if (lastSavedDraft().sources.fofatoto.label !== 'fofatoto') throw new Error('empty label did not fall back on save');
+});
+
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory({ ...INVENTORY, configVersion: '1'.repeat(64) });
+click(buttonWith('管理工具组'));
+renderOnce();
+fofaLabelInput().props.onChange({ target: { value: 'My' } });
+renderOnce();
+currentInventory = {
+  ...INVENTORY, configVersion: '2'.repeat(64),
+  sources: INVENTORY.sources.map(row => row.id === 'fofatoto' ? { ...row, label: 'My' } : row),
+};
+saveResult = { status: 200, body: { ok: true, saved: true, configVersion: currentInventory.configVersion } };
+click(currentSaveButton());
+await settle();
+saveResult = null;
+fofaLabelInput().props.onChange({ target: { value: 'My ' } });
+renderOnce();
+await settleLong(960);
+check('manage groups: confirmation of a save keeps whitespace typed after that save', () => {
+  if (componentProps.memory.awaitingSnapshot) throw new Error('readback did not confirm the save');
+  if (fofaLabelInput()?.props.value !== 'My ') throw new Error('readback erased the space between words');
+  if (!componentProps.memory.snapshot.dirty) throw new Error('readback cleared a new edit');
+});
+
 for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
 activePanelId = 'dsh-tool-exposure';
 for (const cleanup of cleanups.toReversed()) cleanup();
