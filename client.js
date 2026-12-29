@@ -1716,7 +1716,7 @@ window.__ModuleLoader__.load({
           }
         } catch (error) {
           if (!mounted.current || token !== seq.current) return;
-          setNotice({ tone: 'error', text: fill(t('rescanFailed'), { error: errorTextOf(error) }) });
+          if (!background) setNotice({ tone: 'error', text: fill(t('rescanFailed'), { error: errorTextOf(error) }) });
         } finally {
           if (mounted.current && token === seq.current) {
             if (!background) setBusy('');

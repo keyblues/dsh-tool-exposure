@@ -2024,6 +2024,22 @@ check('manage addForm: 4096 characters excluding commas and whitespace are accep
   if (added?.match !== fullMatch.join(', ')) throw new Error('valid match was truncated');
 });
 
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory(allRegistered);
+inventoryShouldFail = true;
+changes();
+await settleLong(320);
+check('background rescan: transient failure does not show a persistent error notice', () => {
+  if (texts().some(text => text.includes('重新扫描失败'))) throw new Error('background failure showed error notice');
+});
+click(buttonWith('重新扫描'));
+await settle();
+check('manual rescan: failure still shows the rescan error notice', () => {
+  if (!texts().some(text => text.includes('重新扫描失败'))) throw new Error('manual rescan failure hid error notice');
+});
+inventoryShouldFail = false;
+
 for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
 activePanelId = 'dsh-tool-exposure';
 for (const cleanup of cleanups.toReversed()) cleanup();
