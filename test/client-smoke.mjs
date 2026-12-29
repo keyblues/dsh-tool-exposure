@@ -1845,6 +1845,29 @@ check('manage groups: confirmation of a save keeps whitespace typed after that s
   if (!componentProps.memory.snapshot.dirty) throw new Error('readback cleared a new edit');
 });
 
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory(INVENTORY);
+click(nodesBy(node => hasClass(node, 'tx-roleCard'))[1]);
+renderOnce();
+click(namedSwitch('FOFA 测绘 ·'));
+renderOnce();
+check('resetRole: editing an unconfigured role makes draft dirty', () => {
+  if (currentSaveButton().props.disabled || !texts().includes('有未保存的修改')) throw new Error('edit did not dirty draft');
+});
+click(buttonWith('恢复全局默认'));
+renderOnce();
+check('resetRole: resetting an initially unconfigured role clears the dirty state', () => {
+  if (!currentSaveButton().props.disabled || texts().includes('有未保存的修改')) throw new Error('draft stayed dirty after resetRole');
+});
+click(nodesBy(node => hasClass(node, 'tx-roleCard'))[0]);
+renderOnce();
+click(buttonWith('恢复全局默认'));
+renderOnce();
+check('resetRole: resetting an originally configured role marks the draft dirty', () => {
+  if (currentSaveButton().props.disabled || !texts().includes('有未保存的修改')) throw new Error('configured reset did not dirty draft');
+});
+
 for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
 activePanelId = 'dsh-tool-exposure';
 for (const cleanup of cleanups.toReversed()) cleanup();

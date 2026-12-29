@@ -1794,8 +1794,10 @@ window.__ModuleLoader__.load({
       const resetRole = (roleId) => {
         updateDraft((current) => {
           if (!Object.prototype.hasOwnProperty.call(current.roles, roleId)) return current;
+          const original = baseline ? roleEntryOf(baseline, roleId) : null;
           const roles = { ...current.roles };
-          delete roles[roleId];
+          if (original && !original.configured) roles[roleId] = original;
+          else delete roles[roleId];
           return { ...current, roles };
         });
       };
