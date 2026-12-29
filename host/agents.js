@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildToolIndex, resolveRolePolicy, roleEntryOf } from '../policy.js';
 import { readSessionPolicy, sessionPolicyPath, writeSessionPolicy } from '../session-policy.js';
 import { TAG, optionalService, liveAgents } from './services.js';
-import { promptListener, bindCuaSkillFilter } from './prompts.js';
+import { promptListener, bindCuaSkillFilter, hasPromptRestrictions, offersPtcProgram } from './prompts.js';
 import { normalizeConfig } from './config.js';
 import { toolCatalogOf, discoverMcpServers } from './catalog.js';
 
@@ -288,7 +288,8 @@ function liftAllRestrictions(ctx) {
         continue;
       }
     }
-    if (readAgentState(agent, APPLIED)?.dispose) lifted++;
+    const filtersPrompt = readAgentState(agent, PROMPT_FILTER) && hasPromptRestrictions(readAgentState(agent, POLICY_VIEW));
+    if (readAgentState(agent, APPLIED)?.dispose || filtersPrompt) lifted++;
     releaseAgent(agent);
     setAgentState(agent, LEGACY, true);
     setAgentState(agent, POLICY_SNAPSHOT, undefined);
@@ -354,17 +355,37 @@ function shouldHideCuaForScope(ctx, scope) {
   const tools = optionalService(ctx, 'tools');
   const chain = tools?.scopeChainOf?.(scope) ?? (scope.ctx ? tools?.agentToolScopeChain?.(scope) : undefined) ?? [scope];
   for (const layer of chain) {
+    try {
+      tools?.beforeResolution?.(layer);
+    } catch {
+      // Only a previously applied policy can be used during a preset outage.
+      if (!readAgentState(layer, POLICY_VIEW)) return true;
+    }
     const view = readAgentState(layer, POLICY_VIEW);
     if (view === undefined) continue;
     if (view.hideCuaPrompt) return true;
-    // The skill catalog is built before ToolStep.capture(). A native root
-    // can exclude CUA independently of the role. PTC exposes it as a binding.
-    const root = tools?.selectExposureRoot?.(layer)?.registry;
-    if (!root || !view.visible.has(view.cuaTool)) return false;
-    if (typeof root.bindings === 'function') {
-      return !root.bindings(layer).some(tool => tool.name === view.cuaTool);
+    if (!tools) return true;
+    if (!tools.selectBaseRoot) return false;
+    // Manual groups only cover global tools. An ungrouped agent can have
+    // either CUA entry, or neither while the provider is reloading.
+    const names = view.visible.has(view.cuaTool) ? [view.cuaTool] : ['cua', 'cua_run_code'];
+    try {
+      // Skills precede ToolStep.capture(). Use the host's root guard so both
+      // PTC bindings and native registrations use the policy refreshed above.
+      return tools.callRoot(() => {
+        const root = tools.selectBaseRoot(layer);
+        const selected = tools.selectRoot(layer);
+        if (typeof root.bindings === 'function') {
+          // A host registry can withdraw the program while its bindings remain.
+          if (selected !== root && !offersPtcProgram(root, { declarations: selected.getAll(layer) })) return true;
+          return !root.bindings(layer).some(tool => names.includes(tool.name));
+        }
+        return !names.some(name => selected.get(name, layer));
+      });
+    } catch {
+      // An unavailable root must not expose CUA or break unrelated skills.
+      return true;
     }
-    return !tools.get(view.cuaTool, layer);
   }
   return false;
 }

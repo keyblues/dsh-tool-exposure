@@ -61,9 +61,8 @@ function toolCatalogOf(tools, agent = null, captured) {
  * 发现启用的 MCP 服务器（包含没有任何工具、只提供 instructions/资源的服务器）。
  * 显式停用的配置只用于保护原规则。同名的实际注册或启用配置优先。
  *
- * 来源：mcpManager.list()（Settings 管理的服务器）、configEditor 里的直接
- * dsh-mcp-client 配置行、以及工具目录 provider.mcpServer。三处都只是内存读取；
- * 任一来源失败只降级（少发现几个组），不影响策略本身。
+ * 合并工具目录、MCP 管理器、直接配置行和全局资源注册。任一来源读取失败时
+ * 保留其他来源的结果，并让清单暂停未匹配规则清理。
  */
 function discoverMcpServers(ctx, catalogs = [], failures = [], disabled = new Set()) {
   const names = new Set();
@@ -106,6 +105,18 @@ function discoverMcpServers(ctx, catalogs = [], failures = [], disabled = new Se
       failures.push(error);
       console.warn(`${TAG} configEditor.entries() failed: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+  try {
+    // A missing optional service is normal. A failed read is an incomplete scan.
+    const globalServers = ctx?.get?.('mcpResources')?.layers?.global?.servers;
+    if (globalServers != null) {
+      for (const server of globalServers.keys()) {
+        if (typeof server === 'string' && MCP_SERVER_NAME.test(server)) names.add(server);
+      }
+    }
+  } catch (error) {
+    failures.push(error);
+    console.warn(`${TAG} mcpResources.layers.global.servers failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   for (const name of names) disabled.delete(name);
   return [...names].sort();

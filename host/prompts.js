@@ -141,9 +141,26 @@ export function deferredMcpTools(definition, server) {
   return text.split('\n').map(line => catalogTool(line, server)).filter(Boolean);
 }
 
+function hasHiddenLoaderTools(server, overrides) {
+  return overrides && Object.keys(overrides).some(name =>
+    overrides[name] === 'off' && name.startsWith('mcp__' + server + '__'));
+}
+
+// A manual allow list hides ungrouped MCP sections. A visible loader can
+// also have a restricted catalog before it registers any individual tools.
+export function hasPromptRestrictions(view) {
+  if (!view) return false;
+  if (view.mode === 'allow' || view.hideCuaPrompt) return true;
+  for (const [server, enabled] of view.serverPrompts ?? []) {
+    if (!enabled) return true;
+    if (view.serverTools?.get(server)?.includes('mcp__' + server + '__load_tools')
+      && hasHiddenLoaderTools(server, view.toolOverrides)) return true;
+  }
+  return false;
+}
+
 function filterLoaderCatalog(text, server, overrides) {
-  if (typeof text !== 'string' || !text || !overrides || !Object.keys(overrides).some(name =>
-    overrides[name] === 'off' && name.startsWith('mcp__' + server + '__'))) return text;
+  if (typeof text !== 'string' || !text || !hasHiddenLoaderTools(server, overrides)) return text;
   const lines = text.split('\n');
   let kept = 0;
   const filtered = lines.filter(line => {
@@ -159,6 +176,14 @@ function filterLoaderCatalog(text, server, overrides) {
 
 const stepNames = new WeakMap();
 
+// Execution hosts can wrap the program or replace it with an unrelated tool.
+// Let the PTC registry recognize its own entry and any host-derived copies.
+export function offersPtcProgram(root, step) {
+  if (typeof root?.bindings !== 'function') return false;
+  return typeof root.declaredBy === 'function'
+    ? root.declaredBy(step) : step.declarations.some(tool => tool.name === 'run_code');
+}
+
 export function admittedToolNames(context) {
   const step = context?.toolStep;
   if (!step) return context?.toolSet?.view?.(context?.scope) ?? null;
@@ -170,8 +195,9 @@ export function admittedToolNames(context) {
     const tools = step.agent.ctx.tools;
     const root = tools.selectBaseRoot?.(step.agent);
     // A native tool named run_code does not admit the rest of the registry.
-    const bindings = root?.bindings?.(step.agent, step) ?? [];
-    for (const tool of bindings) names.add(tool.name);
+    if (offersPtcProgram(root, step)) {
+      for (const tool of root.bindings(step.agent, step)) names.add(tool.name);
+    }
   }
   stepNames.set(step, names);
   return names;
@@ -199,7 +225,7 @@ function filterMcpPresentation(assembly, view, context, origins, incremental = f
     });
   }
   for (const section of assembly.sections) {
-    if (!isObject(section)) {
+    if (!isObject(section) || section.retire === true) {
       sections.push(section);
       continue;
     }

@@ -1238,10 +1238,10 @@ window.__ModuleLoader__.load({
               if (!matchesSavedConfig(payload, confirmation)) continue;
               if (memory) memory.awaitingSnapshot = null;
               setNotice((current) => current?.kind === 'rescanWaiting' ? null : current);
-              // 后台重扫期间用户又改了草稿：不能用服务端状态覆盖。
+              // 保存确认按规范化规则匹配，保护新输入则须比较原始草稿（含空格和分隔符）。
               if (draftRef.current === null) return;
               applyInventory(payload, { keepDraft: formRef.current
-                || stableSnapshot(serializeDraft(draftRef.current)) !== confirmation.snapshot });
+                || stableSnapshot(draftRef.current) !== confirmation.rawSnapshot });
               return;
             } catch {
               if (!stillCurrent()) return;
@@ -1274,7 +1274,7 @@ window.__ModuleLoader__.load({
       // Undoing the last edit on an inherited role must not silently pin
       // its mode. Explicitly configured roles keep their own baseline.
       const withRole = (current, roleId, entry) => {
-        const original = baseline?.roles[roleId];
+        const original = baseline ? roleEntryOf(baseline, roleId) : null;
         const fallback = current.unlisted === 'closed' ? 'allow' : 'open';
         const roles = { ...current.roles };
         if (!original?.configured && entry.mode === fallback
@@ -1290,7 +1290,7 @@ window.__ModuleLoader__.load({
       const changeMode = (roleId, mode) => {
         const nextMode = mode === 'allow' ? 'allow' : 'open';
         updateDraft((current) => {
-          const stored = current.roles[roleId];
+          const stored = roleEntryOf(current, roleId);
           const configured = isObject(stored) && stored.configured === true;
           const fallback = current.unlisted === 'closed' ? 'allow' : 'open';
           // 未配置的角色点「已选中的默认项」不应物化配置，否则会悄悄脱离全局默认。
@@ -1405,6 +1405,7 @@ window.__ModuleLoader__.load({
         ) {
           return;
         }
+        setRenameForm((current) => (current?.id === id ? null : current));
         updateDraft((current) => {
           const sources = { ...current.sources };
           delete sources[id];
@@ -1446,6 +1447,10 @@ window.__ModuleLoader__.load({
         const match = splitMatch(addForm.match);
         if (match.length === 0) {
           setNotice({ tone: 'error', text: fill(t('manageEmptyMatch'), { label: label === '' ? id : label }) });
+          return;
+        }
+        if (matchTooLong(match)) {
+          setNotice({ tone: 'error', text: t('manageMatchTooLong') });
           return;
         }
         updateDraft((current) => {
@@ -1547,15 +1552,16 @@ window.__ModuleLoader__.load({
           // A failed preset mount only has a fallback catalog. Neither a
           // temporary role restriction nor manual mode proves an uninstall.
           if (configured && role.catalogComplete && !role.broken && !matchProblem) {
+            const baseRole = baseline ? roleEntryOf(baseline, role.id) : null;
             for (const [key, value] of Object.entries(overrides.groups)) {
-              if (baseline?.roles[role.id]?.groups[key] !== value) continue;
+              if (baseRole?.groups?.[key] !== value) continue;
               if (Object.hasOwn(draft.sources, key) || known.groups.has(key)) continue;
               if (draft.discovery || !key.startsWith('@')) {
                 inactive.push({ roleId: role.id, field: 'groups', key, value });
               }
             }
             for (const [key, value] of Object.entries(overrides.tools)) {
-              if (baseline?.roles[role.id]?.tools[key] !== value) continue;
+              if (baseRole?.tools?.[key] !== value) continue;
               if (known.hasTool(key)) continue;
               inactive.push({ roleId: role.id, field: 'tools', key, value });
             }
@@ -1653,7 +1659,8 @@ window.__ModuleLoader__.load({
         setBusy(action);
         setNotice(null);
         // Reset bypasses draft validation and never sends legacy rules to the host.
-        const postedDraft = reset ? draftFromInventory({ discovery: true }) : JSON.parse(JSON.stringify(draft));
+        const postedDraft = reset ? draftFromInventory({ discovery: true }) : JSON.parse(draftSnapshot);
+        const rawSnapshot = reset ? stableSnapshot(postedDraft) : draftSnapshot;
         const rules = serializeDraft(postedDraft);
         const snapshot = stableSnapshot(rules);
         const body = reset ? {} : rules;
@@ -1662,7 +1669,7 @@ window.__ModuleLoader__.load({
         const request = requestJson(route, { method: 'POST', body: JSON.stringify(body) }).then((payload) => {
           if (payload.saved !== true) throw new Error(typeof payload.error === 'string' && payload.error !== '' ? payload.error : t('saveFailedShort'));
           const version = typeof payload.configVersion === 'string' ? payload.configVersion : null;
-          const confirmation = { snapshot, version, baseVersion: configVersion };
+          const confirmation = { snapshot, rawSnapshot, version, baseVersion: configVersion };
           const notice = { tone: 'ok', text: reset ? t('resetConfigDone') : t('saved') };
           const resetSelection = activeRole?.id ?? roles[0]?.id ?? '';
           if (memory) memory.awaitingSnapshot = confirmation;
@@ -1671,7 +1678,7 @@ window.__ModuleLoader__.load({
             memory.snapshot = { ...memory.snapshot, draft: savedDraft, baseline: postedDraft, configVersion: version,
               ...(reset ? { selectedRole: resetSelection, roleQuery: '', toolQuery: '', visibility: 'all',
                 addForm: null, renameForm: null } : {}),
-              dirty: stableSnapshot(savedDraft) !== stableSnapshot(postedDraft), notice };
+              dirty: stableSnapshot(savedDraft) !== rawSnapshot, notice };
           }
           return { postedDraft, confirmation, notice, resetSelection };
         });
@@ -1709,7 +1716,7 @@ window.__ModuleLoader__.load({
           }
         } catch (error) {
           if (!mounted.current || token !== seq.current) return;
-          setNotice({ tone: 'error', text: fill(t('rescanFailed'), { error: errorTextOf(error) }) });
+          if (!background) setNotice({ tone: 'error', text: fill(t('rescanFailed'), { error: errorTextOf(error) }) });
         } finally {
           if (mounted.current && token === seq.current) {
             if (!background) setBusy('');
@@ -1753,8 +1760,9 @@ window.__ModuleLoader__.load({
         updateDraft((current) => {
           const roles = { ...current.roles };
           for (const { roleId, field, key, value } of items) {
-            if (roles[roleId]?.[field]?.[key] !== value) continue;
-            if (roles[roleId] === current.roles[roleId]) roles[roleId] = ensureRoleEntry(current, roleId);
+            const target = Object.hasOwn(roles, roleId) ? roles[roleId] : null;
+            if (!target || target[field]?.[key] !== value) continue;
+            if (target === roleEntryOf(current, roleId)) roles[roleId] = ensureRoleEntry(current, roleId);
             delete roles[roleId][field][key];
           }
           return { ...current, roles };
@@ -1793,8 +1801,10 @@ window.__ModuleLoader__.load({
       const resetRole = (roleId) => {
         updateDraft((current) => {
           if (!Object.prototype.hasOwnProperty.call(current.roles, roleId)) return current;
+          const original = baseline ? roleEntryOf(baseline, roleId) : null;
           const roles = { ...current.roles };
-          delete roles[roleId];
+          if (original && !original.configured) roles[roleId] = original;
+          else delete roles[roleId];
           return { ...current, roles };
         });
       };
@@ -1835,11 +1845,14 @@ window.__ModuleLoader__.load({
       /* ----------------------------- 渲染 ----------------------------- */
 
       const addId = addForm === null ? '' : asText(addForm.id);
+      const addMatch = addForm === null ? [] : splitMatch(addForm.match);
+      const addMatchTooLong = addForm !== null && matchTooLong(addMatch);
       const addReady =
         addForm !== null &&
         SOURCE_ID_PATTERN.test(addId) &&
         !Object.prototype.hasOwnProperty.call(draft.sources, addId) &&
-        splitMatch(addForm.match).length > 0;
+        addMatch.length > 0 &&
+        !addMatchTooLong;
       const addHint =
         addForm === null || addReady
           ? ''
@@ -1849,7 +1862,9 @@ window.__ModuleLoader__.load({
               ? fill(t('manageInvalidId'), { id: addId })
               : Object.prototype.hasOwnProperty.call(draft.sources, addId)
                 ? t('manageDuplicateId')
-                : fill(t('manageEmptyMatch'), { label: asText(addForm.label) === '' ? addId : asText(addForm.label) });
+                : addMatch.length === 0
+                  ? fill(t('manageEmptyMatch'), { label: asText(addForm.label) === '' ? addId : asText(addForm.label) })
+                  : t('manageMatchTooLong');
 
       const visibleRoles = roles.filter((role) => `${role.id} ${role.displayName} ${role.displayDescription}`.toLowerCase().includes(roleQuery.trim().toLowerCase()));
       const roleCards = visibleRoles.map((role) => {
@@ -2101,7 +2116,7 @@ window.__ModuleLoader__.load({
 
       const activeName = activeRole === null ? '' : activeRole.displayName;
       const activeMode = activeView === null ? 'open' : activeView.mode;
-      const legacyOfficial = draft.discovery && draft.roles[selectedRole]?.groups?.['@official'];
+      const legacyOfficial = draft.discovery && roleEntryOf(draft, selectedRole)?.groups?.['@official'];
       const headerStatus = busy === 'save' ? t('saving')
         : busy === 'resetConfig' ? t('resettingConfig')
         : busy === 'rescan' ? t('rescanning') : dirty ? t('unsaved') : t('intro');
@@ -2503,7 +2518,7 @@ window.__ModuleLoader__.load({
                       h('input', {
                         className: 'tx-input',
                         type: 'text',
-                        value: groupLabel(id, source.label),
+                        value: source.label,
                         spellCheck: false,
                         disabled: locked,
                         placeholder: id,
@@ -2520,7 +2535,6 @@ window.__ModuleLoader__.load({
                         value: source.match,
                         spellCheck: false,
                         disabled: locked,
-                        maxLength: 1024,
                         placeholder: t('manageMatchHint'),
                         onChange: (event) => changeSource(id, { match: event.target.value }),
                       }),
@@ -2609,7 +2623,6 @@ window.__ModuleLoader__.load({
                             value: addForm.match,
                             spellCheck: false,
                             disabled: locked,
-                            maxLength: 1024,
                             placeholder: t('manageMatchHint'),
                             onChange: (event) => editAddForm('match', event.target.value),
                           }),

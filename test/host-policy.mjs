@@ -1435,10 +1435,59 @@ check('discoverMcpServers: manager、config 行与工具目录三来源合并', 
   eq(T.discoverMcpServers({ get: () => undefined }, []), [], 'no sources means no servers');
 });
 
+check('discoverMcpServers: reads global mcpResources servers and records failures', () => {
+  const disabled = new Set();
+  const ctx = {
+    get(name) {
+      if (name === 'configEditor') return {
+        entries: () => [{ options: { name: '@deepseek-ai/dsh-mcp-client', disabled: true, config: { serverName: 'disabled' } } }],
+      };
+      if (name === 'mcpResources') return {
+        layers: { global: { servers: new Map([['global-res', {}], ['bad name!', {}], ['disabled', {}]]) } },
+      };
+      return undefined;
+    },
+  };
+  eq(T.discoverMcpServers(ctx, [], [], disabled), ['disabled', 'global-res'], 'global resource servers discovered');
+  eq([...disabled], [], 'live global resource server overrides disabled entry');
+  const failures = [];
+  const brokenCtx = {
+    get(name) {
+      if (name === 'mcpResources') return {
+        layers: { global: { servers: { keys() { throw new Error('boom'); } } } },
+      };
+      return undefined;
+    },
+  };
+  eq(T.discoverMcpServers(brokenCtx, [], failures), [], 'throwing resource layer degrades safely');
+  eq(failures.length, 1, 'failure recorded');
+});
+
+check('discoverMcpServers: a failed resource-layer read keeps discoveries from other sources', () => {
+  const unavailable = () => { throw new Error('resource layer unavailable'); };
+  for (const resources of [
+    unavailable,
+    () => ({ get layers() { return unavailable(); } }),
+    () => ({ layers: { get global() { return unavailable(); } } }),
+    () => ({ layers: { global: { get servers() { return unavailable(); } } } }),
+    () => ({ layers: { global: { servers: { get keys() { return unavailable(); } } } } }),
+  ]) {
+    const ctx = {
+      get(name) {
+        if (name === 'mcpResources') return resources();
+        if (name === 'mcpManager') return { list: () => [{ name: 'managed' }] };
+      },
+    };
+    const errors = [];
+    eq(T.discoverMcpServers(ctx, [MCP_CATALOG], errors), ['ida', 'managed'], 'other sources preserved');
+    eq(errors.length, 1, 'incomplete inventory must pause cleanup');
+  }
+});
+
 const mcpRecovery = T.normalizeConfig({
   roles: { writer: { mode: 'allow', groups: { '@mcp/reports': 'on' }, tools: { mcp__reports__write: 'off' } } },
 });
-const mcpInventory = (list, entries = () => []) => T.buildInventory({
+const mcpInventory = (list, entries = () => [], resources) => T.buildInventory({
   tools: {
     toolCatalog: () => [{ name: 'mcp__active__read', provider: { plugin: '@deepseek-ai/dsh-mcp-client', mcpServer: 'active' } }],
     presetToolCatalog() { return this.toolCatalog(); },
@@ -1446,6 +1495,7 @@ const mcpInventory = (list, entries = () => []) => T.buildInventory({
   get(key) {
     if (key === 'configEditor') return { entries };
     if (key === 'mcpManager') return { list };
+    if (key === 'mcpResources') return resources;
     if (key === 'agentPresets') return { list: () => [{ id: 'writer' }] };
   },
 }, mcpRecovery);
@@ -1469,9 +1519,14 @@ check('inventory: disabled MCP servers stay dormant until re-enabled, unlike liv
   eq(resumedInventory.roles[0].tools, { mcp__reports__write: 'off' }, 'tool override retained');
   eq(resumedInventory.roles[0].groups, { '@mcp/reports': 'on' }, 'server rule retained');
 });
-for (const partial of [await mcpInventory(() => null), await mcpInventory(() => [], () => null)]) {
-  check('inventory: a malformed server or configuration list suspends cleanup', () => {
+for (const partial of [
+  await mcpInventory(() => null),
+  await mcpInventory(() => [], () => null),
+  await mcpInventory(() => [], undefined, { get layers() { throw new Error('resource layer unavailable'); } }),
+]) {
+  check('inventory: an incomplete MCP source suspends cleanup', () => {
     eq(partial.roles[0].catalogComplete, false, 'partial list');
+    eq(partial.mcpServers.map(server => server.name), ['active'], 'the known server remains visible');
     ok(partial.diagnostics.some(item => item.text.includes('MCP')), 'incomplete scan diagnostic');
     eq(partial.roles[0].tools, mcpRecovery.roles.writer.tools, 'preserved tool override');
   });
@@ -1569,6 +1624,22 @@ check('session search and CUA guidance follow the captured native or PTC step', 
   eq(T.filterMcpPresentation(assembly, restricted, ptc).sections, [cua, other], 'a binding cannot widen a role rule');
   const restored = T.filterMcpPresentation({ sections: [other] }, view, undefined, undefined, true, assembly.sections);
   eq(restored.sections.filter(s => s.retire).map(s => s.name), [search.name, cua.name], 'retire detached guidance only');
+});
+
+check('filterMcpPresentation: preserves upstream retire sections verbatim', () => {
+  const retired = {
+    name: 'computer-use:dsh-cua', order: 10, retire: true, interpolate: false,
+    text: 'The CUA instructions no longer apply.',
+  };
+  const other = { name: 'project', text: 'Keep me.' };
+  const assembly = { sections: [retired, other] };
+  const view = makeView();
+  view.hideCuaPrompt = true;
+  ok(T.filterMcpPresentation(assembly, view) === assembly, 'non-incremental keeps upstream retire section');
+  ok(
+    T.filterMcpPresentation(assembly, view, undefined, undefined, true, [{ name: 'computer-use:dsh-cua', text: 'old' }]) === assembly,
+    'incremental keeps upstream retire text without duplicating',
+  );
 });
 
 check('filterMcpPresentation: non-Error admission failures stay fail-closed', () => {
@@ -1721,11 +1792,85 @@ check('applyAgentPolicy: waterfall 监听器按角色裁剪 MCP 提示词', () =
   eq(promptAssembly.sections.length, 4, 'input assembly untouched');
 });
 
-T.liftAllRestrictions(promptCtx);
+const liftedBoth = T.liftAllRestrictions(promptCtx);
 check('liftAllRestrictions: 同时解除提示词监听器并清空视图', () => {
+  eq(liftedBoth, 1, 'count the same agent only once');
   eq(promptAgent.__listeners.length, 0, 'listener removed');
   eq(T.readAgentState(promptAgent, T.POLICY_VIEW), undefined, 'view cleared');
 });
+
+check('liftAllRestrictions: counts prompt-only suppression without counting unrestricted open sessions', () => {
+  const promptOnlyAgent = makePromptAgent('standard');
+  const unrestrictedAgent = makePromptAgent('other');
+  promptOnlyAgent.ctx.tools.agentToolCatalog = () => [];
+  unrestrictedAgent.ctx.tools.agentToolCatalog = () => [];
+  const config = T.normalizeConfig({
+    discovery: true,
+    roles: { standard: { mode: 'open', groups: { '@mcp/quiet': 'off' } } },
+  });
+  const baseCtx = makePluginCtx([promptOnlyAgent, unrestrictedAgent]);
+  const ctx = {
+    ...baseCtx,
+    get(name) {
+      if (name === 'mcpManager') return { list: () => [{ name: 'quiet' }] };
+      return baseCtx.get(name);
+    },
+  };
+  T.applyAgentPolicy(ctx, promptOnlyAgent, config);
+  T.applyAgentPolicy(ctx, unrestrictedAgent, config);
+  eq(T.readAgentState(promptOnlyAgent, T.APPLIED)?.dispose, null, 'no tool restriction needed');
+  eq(T.readAgentState(promptOnlyAgent, T.POLICY_VIEW)?.serverPrompts.get('quiet'), false, 'prompt suppressed');
+  eq(T.readAgentState(unrestrictedAgent, T.APPLIED)?.dispose, null, 'unrestricted has no tool restriction');
+  eq(T.liftAllRestrictions(ctx), 1, 'only the prompt-suppressed session is counted');
+});
+
+async function liftAfterAssembly(config, assembly, catalog) {
+  const agent = makePromptAgent('reviewer');
+  const ctx = makePluginCtx([agent]);
+  if (catalog) agent.ctx.tools.agentToolCatalog = () => catalog;
+  T.applyAgentPolicy(ctx, agent, config);
+  const listener = agent.__listeners.find(item => item.event === 'system-prompt/assemble').listener;
+  const filtered = await listener(assembly, {}, async () => assembly);
+  const lifted = T.liftAllRestrictions(ctx);
+  return { filtered, lifted, listeners: agent.__listeners.length, second: T.liftAllRestrictions(ctx) };
+}
+
+const manualLift = await liftAfterAssembly(T.normalizeConfig({
+  discovery: false, sources: {}, roles: { reviewer: { mode: 'allow' } },
+}), promptAssembly);
+check('liftAllRestrictions: a manual allow list can hide MCP instructions without masking tools', () => {
+  eq(manualLift.filtered.sections.map(s => s.name), ['harness:identity'], 'MCP hidden');
+  eq(manualLift.listeners, 0, 'prompt filter removed');
+  eq(manualLift.lifted, 1, 'one affected agent');
+  eq(manualLift.second, 0, 'no duplicate count');
+});
+
+const loaderHeading = '### On-demand tools from MCP server books';
+const loaderAssembly = {
+  sections: [{ name: 'mcp:books:tools', text: loaderHeading + '\n- lookup: Find\n- status: Check' }],
+};
+const loaderCatalog = [{
+  name: 'mcp__books__load_tools',
+  provider: { plugin: '@deepseek-ai/dsh-mcp-client', mcpServer: 'books' },
+}];
+const deferredLift = await liftAfterAssembly(T.normalizeConfig({
+  roles: { reviewer: { mode: 'open', tools: { mcp__books__lookup: 'off' } } },
+}), loaderAssembly, loaderCatalog);
+check('liftAllRestrictions: a hidden deferred tool changes the loader catalog before registration', () => {
+  eq(deferredLift.filtered.sections[0].text, loaderHeading + '\n- status: Check', 'filtered');
+  eq(deferredLift.listeners, 0, 'prompt filter removed');
+  eq(deferredLift.lifted, 1, 'one affected agent');
+  eq(deferredLift.second, 0, 'no duplicate count');
+});
+
+const openLift = await liftAfterAssembly(T.normalizeConfig({
+  roles: { reviewer: { mode: 'open', tools: { mcp__books__lookup: 'on', mcp__other__lookup: 'off' } } },
+}), loaderAssembly, loaderCatalog);
+check('liftAllRestrictions: enabling a deferred tool or hiding one on an absent server leaves the loader open', () => {
+  ok(openLift.filtered === loaderAssembly, 'no prompt change');
+  eq(openLift.lifted, 0, 'no active restriction');
+});
+
 T.applyAgentPolicy(promptCtx, promptAgent, MCP_APPLY_CONFIG);
 check('applyAgentPolicy: 解除后的会话保持解除（legacy 语义）', () => {
   eq(promptAgent.__listeners.length, 0, 'lifted agent stays lifted');

@@ -155,6 +155,23 @@ try {
       return { id };
     },
   };
+  function checkCuaVisibility(agent, hidden, message, failLookup = false) {
+    const original = presets.composedPreset;
+    let reads = 0;
+    presets.composedPreset = ctx => {
+      if (scopeOf(ctx) === agent) {
+        reads++;
+        if (failLookup) throw new Error('preset temporarily unavailable');
+      }
+      return original(ctx);
+    };
+    try {
+      assert.equal(Host.shouldHideCuaForScope(root, agent), hidden, message);
+      assert.equal(reads, 1, message + ' (one policy refresh)');
+    } finally {
+      presets.composedPreset = original;
+    }
+  }
   root.provide('agentPresets', presets);
   const policyConfig = Host.normalizeConfig({
     roles: { reviewer: { mode: 'open', groups: { '@official': 'off' } } },
@@ -208,6 +225,7 @@ try {
     if (pipeline) {
       const { PtcToolRegistry } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-tool-registry-ptc')).href);
       const computerUse = { providerName: 'dsh-cua' };
+      const manual = Host.normalizeConfig({ discovery: false, sources: {} });
       root.provide('computerUse', computerUse);
       const preview = await Host.buildInventory(root, policyConfig);
       assert.equal(preview.roleTools.reviewer.find(t => t.name === 'cua_run_code')?.source, '@plugin/@deepseek-ai/dsh-cua-bundle');
@@ -231,15 +249,61 @@ try {
         assert.deepEqual((await schemaNames(chat)).sort(), ['cua_run_code', 'keep_local']);
         assert.ok(tools.get('cua_run_code', chat));
         assert.equal(Host.shouldHideCuaForScope(root, chat), false);
+        Host.applyAgentPolicy(root, chat, manual, { force: true });
+        checkCuaVisibility(chat, false, 'manual groups keep an available agent-local program');
+        Host.applyAgentPolicy(root, chat, exception, { force: true });
         const unsetRoot = chat.ctx.tools.setRoot({ include: () => () => {}, get: () => undefined, getAll: () => [] });
         try {
           assert.equal(Host.shouldHideCuaForScope(root, chat), true, 'a native root can also hide the CUA skill');
+          Host.applyAgentPolicy(root, chat, manual, { force: true });
+          assert.equal(tools.get('cua_run_code', chat), undefined);
+          assert.ok(!(await schemaNames(chat)).includes('cua_run_code'));
+          checkCuaVisibility(chat, true, 'a restrictive native root also hides the skill in manual mode');
         } finally {
           await unsetRoot();
         }
       } finally {
         await removeProgram();
         await local.dispose();
+      }
+      const cuaHiddenPreset = newScope();
+      const cuaOpenPreset = newScope();
+      presetIds.set(cuaHiddenPreset.key, 'cuaHidden');
+      presetIds.set(cuaOpenPreset.key, 'cuaOpen');
+      const { agent: switchAgent, binding: switchBinding } = openAgent(cuaHiddenPreset.key);
+      const switchProgram = new PtcToolRegistry(switchAgent.ctx, { name: 'cua_run_code', runtime: { language: 'typescript' } });
+      const removeSwitchProgram = switchAgent.ctx.tools.include(switchProgram);
+      try {
+        const switchConfig = Host.normalizeConfig({
+          roles: {
+            cuaHidden: { mode: 'open', groups: { '@plugin/@deepseek-ai/dsh-cua-bundle': 'off' } },
+            cuaOpen: { mode: 'open' },
+          },
+        });
+        Host.applyAgentPolicy(root, switchAgent, switchConfig, { force: true });
+        checkCuaVisibility(switchAgent, true, 'initially hidden role hides CUA skill');
+        switchBinding.rebind(cuaOpenPreset.key);
+        checkCuaVisibility(switchAgent, true, 'failed refresh retains the previous hidden policy', true);
+        checkCuaVisibility(switchAgent, false, 'switching to open role refreshes CUA skill immediately');
+        checkCuaVisibility(switchAgent, false, 'failed refresh still checks the root under the applied open policy', true);
+        const unsetFailing = switchAgent.ctx.tools.setRoot({
+          include: () => () => {}, getAll: () => [], get() { throw new Error('root unavailable'); },
+        });
+        try {
+          checkCuaVisibility(switchAgent, true, 'a failing native root cannot advertise CUA');
+          checkCuaVisibility(switchAgent, true, 'failed refresh cannot bypass the current root', true);
+          assert.throws(() => tools.get('cua_run_code', switchAgent), /root unavailable/);
+        } finally {
+          await unsetFailing();
+        }
+        checkCuaVisibility(switchAgent, true, 'an unloaded root cannot advertise CUA');
+        switchBinding.rebind(cuaHiddenPreset.key);
+        checkCuaVisibility(switchAgent, true, 'switching back to hidden role hides CUA skill immediately');
+        console.log('PASS registry: shouldHideCuaForScope refreshes policy on role switch without tools/change');
+      } finally {
+        const switchIdx = liveAgents.indexOf(switchAgent);
+        if (switchIdx >= 0) liveAgents.splice(switchIdx, 1);
+        await removeSwitchProgram();
       }
       const { agent: ptcAgent } = openAgent(presetA.key);
       const ptc = new PtcToolRegistry(ptcAgent.ctx, { name: 'run_code', runtime: { language: 'typescript' } });
@@ -259,12 +323,50 @@ try {
         if (tools.getRegistration) assert.equal(tools.getRegistration('cua', ptcAgent), undefined);
         Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig({}), { force: true });
         assert.ok(ptc.bindings(ptcAgent, capture()).some(tool => tool.name === 'cua'));
-        assert.equal(Host.shouldHideCuaForScope(root, ptcAgent), false, 'PTC CUA bindings retain their skill');
+        checkCuaVisibility(ptcAgent, false, 'PTC CUA bindings retain their skill');
+        checkCuaVisibility(ptcAgent, false, 'PTC checks the applied policy when refresh fails', true);
+        const bindings = ptc.bindings;
+        try {
+          ptc.bindings = () => { throw new Error('bindings unavailable'); };
+          checkCuaVisibility(ptcAgent, true, 'a failing PTC root cannot advertise CUA');
+          checkCuaVisibility(ptcAgent, true, 'preset outage cannot bypass a failing PTC root', true);
+        } finally {
+          ptc.bindings = bindings;
+        }
         if (tools.getRegistration) {
           assert.equal(tools.getRegistration('cua', ptcAgent)?.name, 'cua');
           assert.equal(tools.get('cua', ptcAgent), undefined, 'PTC bindings are not direct calls');
         }
+        if (typeof tools.setHosts === 'function') {
+          let offered;
+          const restore = ptcAgent.ctx.tools.setHosts({
+            include: () => () => {},
+            get: name => name === offered?.name ? offered : undefined,
+            getAll: () => offered ? [offered] : [],
+          });
+          try {
+            assert.deepEqual(capture().declarations, []);
+            checkCuaVisibility(ptcAgent, true, 'an execution host without the PTC entry cannot advertise CUA');
+            if (typeof ptc.declaredBy === 'function') {
+              offered = definition('run_code');
+              checkCuaVisibility(ptcAgent, true, 'an unrelated entry with the same name does not carry PTC bindings');
+              assert.ok(!Host.admittedToolNames({ toolStep: capture() }).has('cua'));
+              const origin = ptc.get('run_code');
+              offered = { ...origin, origin };
+              checkCuaVisibility(ptcAgent, false, 'a host-derived program retains the CUA binding');
+              assert.ok(Host.admittedToolNames({ toolStep: capture() }).has('cua'));
+            }
+          } finally {
+            await restore();
+          }
+        }
+        Host.applyAgentPolicy(root, ptcAgent, manual, { force: true });
+        checkCuaVisibility(ptcAgent, false, 'manual groups keep a live PTC binding');
         await raw.dispose();
+        assert.ok(!ptc.bindings(ptcAgent, capture()).some(tool => tool.name === 'cua'));
+        checkCuaVisibility(ptcAgent, true, 'manual groups cannot advertise a removed binding');
+        Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig({}), { force: true });
+        checkCuaVisibility(ptcAgent, true, 'automatic groups cannot advertise a removed binding');
         Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig(savedRules), { force: true });
         computerUse.providerName = undefined;
         assert.ok(!(await Host.buildEffective(root, policyConfig, 'reviewer')).hidden.includes('cua_run_code'));
@@ -594,6 +696,21 @@ try {
       const denied = renderPrompt(await assembleStep());
       assert.ok(!denied.includes('### MCP server:'), 'server descriptions dropped: ' + JSON.stringify(denied));
       assert.ok(!denied.includes('## MCP resource servers'), 'server-name listing dropped');
+      // No manager row, server-specific tool, or instructions accompany this global provider.
+      const removeOnlyGlobal = registerResource(promptRoot, 'only-global', 'Global resource fixture');
+      try {
+        assert.ok(Host.discoverMcpServers(promptRoot).includes('only-global'));
+        const rule = Host.normalizeConfig({ roles: { reviewer: { groups: { '@mcp/only-global': 'off' } } } });
+        Host.applyAgentPolicy(promptRoot, mcpAgent, rule, { force: true });
+        const listed = renderPrompt(await assembleStep());
+        assert.ok(listed.includes('["ida","yakit"]') && !listed.includes('only-global'));
+        assert.equal(Host.liftAllRestrictions(promptRoot), 1);
+        assert.ok(renderPrompt(await assembleStep()).includes('only-global'));
+      } finally {
+        await removeOnlyGlobal();
+      }
+      assert.ok(!Host.discoverMcpServers(promptRoot).includes('only-global'));
+      console.log('PASS registry: global resource-only providers follow registration, policy and disposal');
       const allowIda = Host.normalizeConfig({
         roles: { reviewer: { mode: 'open', groups: { '@mcp/ida': 'on', '@mcp/yakit': 'off' } } },
       });
@@ -624,6 +741,22 @@ try {
         await commit();
         assert.deepEqual(active(), expected);
         console.log('PASS registry: persistent prompt state retires hidden instructions once and restores them on re-enable');
+        const retirement = 'The upstream library instructions were withdrawn.';
+        const removeLibrarySection = promptService.section({
+          name: 'mcp:upstream', order: promptOrder, interpolate: false, text: 'Library help.', retirement,
+        });
+        await commit();
+        assert.ok(active().includes('mcp:upstream'));
+        await removeLibrarySection();
+        const withoutLibrary = Host.normalizeConfig({
+          roles: { reviewer: { groups: { '@mcp/yakit': 'off', '@mcp/upstream': 'off' } } },
+        });
+        Host.applyAgentPolicy(promptRoot, mcpAgent, withoutLibrary, { force: true });
+        assert.ok(JSON.stringify(await commit()).includes(retirement), 'keep the provider retirement text');
+        assert.deepEqual(active(), expected);
+        assert.deepEqual(await commit(), [], 'no duplicate retirement');
+        Host.applyAgentPolicy(promptRoot, mcpAgent, allowIda, { force: true });
+        console.log('PASS registry: the upstream retirement is admitted exactly once');
         // Detach a live preset without disposing it, then restore the
         // committed session in a new owner without the old registrations.
         const oldKey = {};
@@ -728,12 +861,17 @@ try {
           const initial = await assembleStep();
           assert.deepEqual(initial.tools.map(t => t.name), [loader]);
           assert.ok(renderPrompt(initial).includes('Library instructions.') && renderPrompt(initial).includes(loader));
-          Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({
+          const partialConfig = Host.normalizeConfig({
             roles: { reviewer: { mode: 'open', tools: { [loaded]: 'off' } } },
-          }), { force: true });
+          });
+          Host.applyAgentPolicy(promptRoot, mcpAgent, partialConfig, { force: true });
           const partialCatalog = renderPrompt(await assembleStep());
           assert.ok(!partialCatalog.includes('- lookup'), 'a hidden on-demand tool must not be advertised before loading');
           assert.ok(partialCatalog.includes('- status'), 'other on-demand tools remain available');
+          assert.equal(Host.liftAllRestrictions(promptRoot), 1, 'a filtered catalog alone counts as one restriction');
+          assert.ok(renderPrompt(await assembleStep()).includes('- lookup'), 'release restores the loader catalog');
+          assert.equal(Host.liftAllRestrictions(promptRoot), 0);
+          Host.applyAgentPolicy(promptRoot, mcpAgent, partialConfig, { force: true });
           await promptTools.get(loader, mcpAgent).execute({ tools: ['lookup'] }, { agent: mcpAgent });
           Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({}));
           assert.equal(promptTools.get(loaded, mcpAgent), undefined);
@@ -1051,9 +1189,28 @@ try {
           assert.deepEqual((await skills.list({ scope: mcpAgent })).map(s => s.name), ['other-skill']);
           assert.equal(await skills.get('computer-use', { scope: mcpAgent }), undefined);
           assert.equal((await skills.get('other-skill', { scope: mcpAgent }))?.name, 'other-skill');
+          skillPresetMap.set(mcpAgent, 'openRole');
+          assert.ok((await skills.list({ scope: mcpAgent })).some(skill => skill.name === 'computer-use'));
+          skillPresetMap.set(mcpAgent, 'reviewer');
+          assert.equal(await skills.get('computer-use', { scope: mcpAgent }), undefined);
+          console.log('PASS registry: list and get pick up a role change before the next tool capture');
 
           assert.deepEqual((await skills.list({ scope: openAgent })).map(s => s.name), ['computer-use', 'other-skill']);
           assert.equal((await skills.get('computer-use', { scope: openAgent }))?.provider, 'dsh-cua');
+
+          const workingPresets = activePresetImpl;
+          activePresetImpl = { composedPreset() { throw new Error('preset temporarily unavailable'); } };
+          try {
+            assert.deepEqual((await skills.list({ scope: openAgent })).map(s => s.name), ['computer-use', 'other-skill']);
+            assert.equal((await skills.get('computer-use', { scope: openAgent }))?.provider, 'dsh-cua');
+            assert.deepEqual((await skills.list({ scope: mcpAgent })).map(s => s.name), ['other-skill']);
+            assert.equal(await skills.get('computer-use', { scope: mcpAgent }), undefined);
+            assert.equal((await skills.get('computer-use', { scope: projectAgent }))?.provider, 'filesystem');
+            assert.throws(() => promptTools.get('cua', openAgent), 'a normal tool query still requires fresh policy');
+          } finally {
+            activePresetImpl = workingPresets;
+          }
+          console.log('PASS registry: skill lookups tolerate preset outages without relaxing real tool resolution');
 
           const projectList = await skills.list({ scope: projectAgent });
           assert.deepEqual(projectList.map(s => s.name), ['computer-use', 'other-skill']);

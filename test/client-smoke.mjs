@@ -1792,6 +1792,254 @@ check('MCP: deferred switches save using the public tool name', () => {
   const tools = lastSavedDraft().roles.reviewer.tools;
   if (tools[lookupName] !== undefined || tools.mcp__notes__status !== 'off') throw new Error('wrong saved exceptions');
 });
+
+/* ---------------- regression tests: labels, resetRole, renameForm, proto keys, addForm limits, bg rescan ---------------- */
+
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+inventoryShouldFail = false;
+saveResult = null;
+await mountInventory({ ...INVENTORY, configVersion: '1'.repeat(64) });
+click(buttonWith('管理工具组'));
+renderOnce();
+const fofaLabelInput = () => nodesBy(node => node.type === 'input' && node.props.placeholder === 'fofatoto')[0];
+check('manage groups: label input preserves trailing spaces and allows clearing', () => {
+  if (!fofaLabelInput()) throw new Error('fofatoto label input not found');
+  fofaLabelInput().props.onChange({ target: { value: 'My ' } });
+  renderOnce();
+  if (fofaLabelInput().props.value !== 'My ') throw new Error('trailing space was stripped');
+  fofaLabelInput().props.onChange({ target: { value: 'My Tools' } });
+  renderOnce();
+  if (fofaLabelInput().props.value !== 'My Tools') throw new Error('multi-word label lost');
+  fofaLabelInput().props.onChange({ target: { value: '' } });
+  renderOnce();
+  if (fofaLabelInput().props.value !== '') throw new Error('empty label snapped back to id');
+});
+click(currentSaveButton());
+await settle();
+check('manage groups: saving an empty label still falls back to the group id', () => {
+  if (lastSavedDraft().sources.fofatoto.label !== 'fofatoto') throw new Error('empty label did not fall back on save');
+});
+
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory({ ...INVENTORY, configVersion: '1'.repeat(64) });
+click(buttonWith('管理工具组'));
+renderOnce();
+fofaLabelInput().props.onChange({ target: { value: 'My' } });
+renderOnce();
+currentInventory = {
+  ...INVENTORY, configVersion: '2'.repeat(64),
+  sources: INVENTORY.sources.map(row => row.id === 'fofatoto' ? { ...row, label: 'My' } : row),
+};
+saveResult = { status: 200, body: { ok: true, saved: true, configVersion: currentInventory.configVersion } };
+click(currentSaveButton());
+await settle();
+saveResult = null;
+fofaLabelInput().props.onChange({ target: { value: 'My ' } });
+renderOnce();
+await settleLong(960);
+check('manage groups: confirmation of a save keeps whitespace typed after that save', () => {
+  if (componentProps.memory.awaitingSnapshot) throw new Error('readback did not confirm the save');
+  if (fofaLabelInput()?.props.value !== 'My ') throw new Error('readback erased the space between words');
+  if (!componentProps.memory.snapshot.dirty) throw new Error('readback cleared a new edit');
+});
+
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory(INVENTORY);
+click(nodesBy(node => hasClass(node, 'tx-roleCard'))[1]);
+renderOnce();
+click(namedSwitch('FOFA 测绘 ·'));
+renderOnce();
+check('resetRole: editing an unconfigured role makes draft dirty', () => {
+  if (currentSaveButton().props.disabled || !texts().includes('有未保存的修改')) throw new Error('edit did not dirty draft');
+});
+click(buttonWith('恢复全局默认'));
+renderOnce();
+check('resetRole: resetting an initially unconfigured role clears the dirty state', () => {
+  if (!currentSaveButton().props.disabled || texts().includes('有未保存的修改')) throw new Error('draft stayed dirty after resetRole');
+});
+click(nodesBy(node => hasClass(node, 'tx-roleCard'))[0]);
+renderOnce();
+click(buttonWith('恢复全局默认'));
+renderOnce();
+check('resetRole: resetting an originally configured role marks the draft dirty', () => {
+  if (currentSaveButton().props.disabled || !texts().includes('有未保存的修改')) throw new Error('configured reset did not dirty draft');
+});
+
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+const renameBase = { ...INVENTORY, configVersion: '1'.repeat(64) };
+const renameSaved = {
+  ...renameBase,
+  configVersion: '2'.repeat(64),
+  sources: renameBase.sources.filter(source => source.id !== 'fofatoto'),
+  roles: renameBase.roles.map(role => role.id === 'asset-expert' ? { ...role, groups: {}, tools: {} } : role),
+};
+await mountInventory(renameBase);
+click(buttonWith('管理工具组'));
+renderOnce();
+click(nodesBy(node => hasClass(node, 'tx-manageRow'))[0] && nodesBy(node => node.type === 'button' && node.children.includes('改名'))[0]);
+renderOnce();
+const renameInput = () => nodesBy(node => node.type === 'input' && hasClass(node, 'tx-renameInput'))[0];
+if (renameInput()) renameInput().props.onChange({ target: { value: 'renamed' } });
+renderOnce();
+click(nodesBy(node => node.type === 'button' && hasClass(node, 'tx-btnDanger') && node.children.includes('删除'))[0]);
+renderOnce();
+check('renameForm: deleting a group while renaming clears the rename form', () => {
+  if (renameInput()) throw new Error('rename input remained after deleting its group');
+});
+saveResult = { status: 200, body: { ok: true, saved: true, appliedTo: 'new-sessions', configVersion: '2'.repeat(64) } };
+currentInventory = renameSaved;
+click(currentSaveButton());
+await settleLong(960);
+saveResult = null;
+const externalConfirmCalls = [];
+const originalConfirm = globalThis.window.confirm;
+globalThis.window.confirm = (msg) => { externalConfirmCalls.push(msg); return false; };
+currentInventory = { ...renameSaved, configVersion: '3'.repeat(64) };
+settingsChanged('ui-settings');
+await settleLong(320);
+globalThis.window.confirm = originalConfirm;
+check('renameForm: after save and rescan, deleting while renaming does not leave editing stuck', () => {
+  if (externalConfirmCalls.length || texts().some(text => text.includes('配置已在别处更新'))
+    || componentProps.memory.snapshot.configVersion !== '3'.repeat(64)) {
+    throw new Error('stale renameForm kept editor locked in editing mode');
+  }
+});
+
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+const protoRoleInventory = await Host.buildInventory({
+  baseUrl: 'file:///profile/package.json',
+  tools: {
+    toolCatalog: () => [{ name: 'read', description: 'Read', provider: { plugin: '@deepseek-ai/dsh-tool-files', official: true } }],
+    presetToolCatalog: async () => [{ name: 'read', description: 'Read', provider: { plugin: '@deepseek-ai/dsh-tool-files', official: true } }],
+  },
+  get(name) {
+    if (name === 'agentPresets') return { list: async () => [{ id: 'toString', order: 1, name: 'ToString Role' }] };
+    if (name === 'configEditor') return { edit() {}, entries: () => [{ options: { id: Host.ROW_ID } }] };
+    return undefined;
+  },
+}, Host.normalizeConfig({ roles: { toString: { mode: 'open', groups: { old_group: 'off' } } } }));
+await mountInventory(protoRoleInventory);
+check('prototype role id: toString loads inactive rules safely', () => {
+  if (unmatched().length !== 1) throw new Error('expected one inactive rule for toString role');
+});
+click(namedSwitch('DSH 基础工具 ·'));
+renderOnce();
+click(namedSwitch('DSH 基础工具 ·'));
+renderOnce();
+click(buttonWith('移除规则'));
+renderOnce();
+click(currentSaveButton());
+await settle();
+check('prototype role id: toString can be edited, undone, cleaned, and saved without throwing', () => {
+  const saved = lastSavedDraft();
+  if (!Object.hasOwn(saved.roles, 'toString') || Object.keys(saved.roles.toString.groups).length !== 0) {
+    throw new Error('toString role did not save cleanly: ' + JSON.stringify(saved.roles));
+  }
+});
+
+// A save copies roles through JSON. A same-version background scan keeps
+// that plain object even when a new preset arrives after the save.
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory(await automaticInventory({ reviewer: automaticCatalogs.reviewer }));
+click(namedSwitch('DSH 基础工具 ·'));
+renderOnce();
+const withLateRole = await automaticInventory({
+  reviewer: automaticCatalogs.reviewer, toString: automaticCatalogs.reviewer,
+}, Host.normalizeConfig({ roles: { reviewer: { mode: 'open', groups: { '@official/core': 'off' } } } }));
+saveResult = { status: 200, body: { ok: true, saved: true, configVersion: withLateRole.configVersion } };
+click(currentSaveButton());
+await settle();
+saveResult = null;
+currentInventory = withLateRole;
+windowListeners.get('focus')();
+await settle();
+click(nodesBy(node => hasClass(node, 'tx-roleCard')).at(-1));
+renderOnce();
+check('prototype role id: a newly discovered toString role can be edited and undone', () => {
+  const state = componentProps.memory.snapshot;
+  if (state.selectedRole !== 'toString' || Object.hasOwn(state.baseline.roles, 'toString')) {
+    throw new Error('expected a new role absent from the saved baseline');
+  }
+  click(namedSwitch('DSH 基础工具 ·'));
+  renderOnce();
+  if (!componentProps.memory.snapshot.dirty) throw new Error('edit lost');
+  click(namedSwitch('DSH 基础工具 ·'));
+  renderOnce();
+  if (componentProps.memory.snapshot.dirty) throw new Error('undo pinned a role override');
+});
+
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory(INVENTORY);
+click(buttonWith('管理工具组'));
+renderOnce();
+const rowMatchInput = nodesBy(node => node.type === 'input' && node.props.placeholder === '工具名或通配符（*）')[0];
+click(buttonWith('添加工具组'));
+renderOnce();
+const addFormNode = () => nodesBy(node => node.type === 'form' && hasClass(node, 'tx-addForm'))[0];
+const addFormInputs = () => {
+  const inputs = [];
+  walk(addFormNode(), item => { if (item.node?.type === 'input') inputs.push(item.node); });
+  return inputs;
+};
+check('manage match inputs: do not enforce the old 1024-char maxLength cap', () => {
+  if (rowMatchInput?.props.maxLength !== undefined || addFormInputs()[2]?.props.maxLength !== undefined) {
+    throw new Error('unexpected maxLength cap on match input');
+  }
+});
+addFormInputs()[0].props.onChange({ target: { value: 'long-group' } });
+addFormInputs()[1].props.onChange({ target: { value: 'Long' } });
+addFormInputs()[2].props.onChange({ target: { value: 'a'.repeat(257) } });
+renderOnce();
+const savesBeforeLong = writesSince(0).length;
+const addSubmit = () => nodesBy(node => node.type === 'button' && node.props.type === 'submit' && node.children.includes('添加'))[0];
+addFormNode().props.onSubmit({ preventDefault() {} });
+renderOnce();
+check('manage addForm: oversized match shows hint, disables submit, and blocks add', () => {
+  if (!texts().some(text => text.includes('匹配项过长'))) throw new Error('missing oversized match hint');
+  if (!addSubmit()?.props.disabled) throw new Error('submit button stayed enabled for oversized match');
+  if (componentProps.memory.snapshot.draft.sources['long-group'] !== undefined) throw new Error('oversized group was added');
+  if (writesSince(0).length !== savesBeforeLong) throw new Error('unexpected save request');
+});
+
+const fullMatch = Array.from({ length: 16 }, (_, i) => i.toString(16).repeat(256));
+addFormInputs()[2].props.onChange({ target: { value: [...fullMatch, 'x'].join(', ') } });
+renderOnce();
+check('manage addForm: a total of 4097 characters is rejected even if every item fits', () => {
+  if (!addSubmit()?.props.disabled) throw new Error('oversized total accepted');
+});
+addFormInputs()[2].props.onChange({ target: { value: fullMatch.join(', ') } });
+renderOnce();
+check('manage addForm: 4096 characters excluding commas and whitespace are accepted', () => {
+  if (addSubmit()?.props.disabled !== false) throw new Error('valid match blocked');
+  addFormNode().props.onSubmit({ preventDefault() {} });
+  renderOnce();
+  const added = componentProps.memory.snapshot.draft.sources['long-group'];
+  if (added?.match !== fullMatch.join(', ')) throw new Error('valid match was truncated');
+});
+
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory(allRegistered);
+inventoryShouldFail = true;
+changes();
+await settleLong(320);
+check('background rescan: transient failure does not show a persistent error notice', () => {
+  if (texts().some(text => text.includes('重新扫描失败'))) throw new Error('background failure showed error notice');
+});
+click(buttonWith('重新扫描'));
+await settle();
+check('manual rescan: failure still shows the rescan error notice', () => {
+  if (!texts().some(text => text.includes('重新扫描失败'))) throw new Error('manual rescan failure hid error notice');
+});
+inventoryShouldFail = false;
+
 for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
 activePanelId = 'dsh-tool-exposure';
 for (const cleanup of cleanups.toReversed()) cleanup();
