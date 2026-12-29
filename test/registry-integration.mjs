@@ -225,6 +225,7 @@ try {
     if (pipeline) {
       const { PtcToolRegistry } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-tool-registry-ptc')).href);
       const computerUse = { providerName: 'dsh-cua' };
+      const manual = Host.normalizeConfig({ discovery: false, sources: {} });
       root.provide('computerUse', computerUse);
       const preview = await Host.buildInventory(root, policyConfig);
       assert.equal(preview.roleTools.reviewer.find(t => t.name === 'cua_run_code')?.source, '@plugin/@deepseek-ai/dsh-cua-bundle');
@@ -248,9 +249,16 @@ try {
         assert.deepEqual((await schemaNames(chat)).sort(), ['cua_run_code', 'keep_local']);
         assert.ok(tools.get('cua_run_code', chat));
         assert.equal(Host.shouldHideCuaForScope(root, chat), false);
+        Host.applyAgentPolicy(root, chat, manual, { force: true });
+        checkCuaVisibility(chat, false, 'manual groups keep an available agent-local program');
+        Host.applyAgentPolicy(root, chat, exception, { force: true });
         const unsetRoot = chat.ctx.tools.setRoot({ include: () => () => {}, get: () => undefined, getAll: () => [] });
         try {
           assert.equal(Host.shouldHideCuaForScope(root, chat), true, 'a native root can also hide the CUA skill');
+          Host.applyAgentPolicy(root, chat, manual, { force: true });
+          assert.equal(tools.get('cua_run_code', chat), undefined);
+          assert.ok(!(await schemaNames(chat)).includes('cua_run_code'));
+          checkCuaVisibility(chat, true, 'a restrictive native root also hides the skill in manual mode');
         } finally {
           await unsetRoot();
         }
@@ -329,7 +337,36 @@ try {
           assert.equal(tools.getRegistration('cua', ptcAgent)?.name, 'cua');
           assert.equal(tools.get('cua', ptcAgent), undefined, 'PTC bindings are not direct calls');
         }
+        if (typeof tools.setHosts === 'function') {
+          let offered;
+          const restore = ptcAgent.ctx.tools.setHosts({
+            include: () => () => {},
+            get: name => name === offered?.name ? offered : undefined,
+            getAll: () => offered ? [offered] : [],
+          });
+          try {
+            assert.deepEqual(capture().declarations, []);
+            checkCuaVisibility(ptcAgent, true, 'an execution host without the PTC entry cannot advertise CUA');
+            if (typeof ptc.declaredBy === 'function') {
+              offered = definition('run_code');
+              checkCuaVisibility(ptcAgent, true, 'an unrelated entry with the same name does not carry PTC bindings');
+              assert.ok(!Host.admittedToolNames({ toolStep: capture() }).has('cua'));
+              const origin = ptc.get('run_code');
+              offered = { ...origin, origin };
+              checkCuaVisibility(ptcAgent, false, 'a host-derived program retains the CUA binding');
+              assert.ok(Host.admittedToolNames({ toolStep: capture() }).has('cua'));
+            }
+          } finally {
+            await restore();
+          }
+        }
+        Host.applyAgentPolicy(root, ptcAgent, manual, { force: true });
+        checkCuaVisibility(ptcAgent, false, 'manual groups keep a live PTC binding');
         await raw.dispose();
+        assert.ok(!ptc.bindings(ptcAgent, capture()).some(tool => tool.name === 'cua'));
+        checkCuaVisibility(ptcAgent, true, 'manual groups cannot advertise a removed binding');
+        Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig({}), { force: true });
+        checkCuaVisibility(ptcAgent, true, 'automatic groups cannot advertise a removed binding');
         Host.applyAgentPolicy(root, ptcAgent, Host.normalizeConfig(savedRules), { force: true });
         computerUse.providerName = undefined;
         assert.ok(!(await Host.buildEffective(root, policyConfig, 'reviewer')).hidden.includes('cua_run_code'));

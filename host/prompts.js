@@ -176,6 +176,14 @@ function filterLoaderCatalog(text, server, overrides) {
 
 const stepNames = new WeakMap();
 
+// Execution hosts can wrap the program or replace it with an unrelated tool.
+// Let the PTC registry recognize its own entry and any host-derived copies.
+export function offersPtcProgram(root, step) {
+  if (typeof root?.bindings !== 'function') return false;
+  return typeof root.declaredBy === 'function'
+    ? root.declaredBy(step) : step.declarations.some(tool => tool.name === 'run_code');
+}
+
 export function admittedToolNames(context) {
   const step = context?.toolStep;
   if (!step) return context?.toolSet?.view?.(context?.scope) ?? null;
@@ -187,8 +195,9 @@ export function admittedToolNames(context) {
     const tools = step.agent.ctx.tools;
     const root = tools.selectBaseRoot?.(step.agent);
     // A native tool named run_code does not admit the rest of the registry.
-    const bindings = root?.bindings?.(step.agent, step) ?? [];
-    for (const tool of bindings) names.add(tool.name);
+    if (offersPtcProgram(root, step)) {
+      for (const tool of root.bindings(step.agent, step)) names.add(tool.name);
+    }
   }
   stepNames.set(step, names);
   return names;

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildToolIndex, resolveRolePolicy, roleEntryOf } from '../policy.js';
 import { readSessionPolicy, sessionPolicyPath, writeSessionPolicy } from '../session-policy.js';
 import { TAG, optionalService, liveAgents } from './services.js';
-import { promptListener, bindCuaSkillFilter, hasPromptRestrictions } from './prompts.js';
+import { promptListener, bindCuaSkillFilter, hasPromptRestrictions, offersPtcProgram } from './prompts.js';
 import { normalizeConfig } from './config.js';
 import { toolCatalogOf, discoverMcpServers } from './catalog.js';
 
@@ -364,16 +364,23 @@ function shouldHideCuaForScope(ctx, scope) {
     const view = readAgentState(layer, POLICY_VIEW);
     if (view === undefined) continue;
     if (view.hideCuaPrompt) return true;
-    if (!view.visible.has(view.cuaTool) || !tools?.selectBaseRoot) return false;
+    if (!tools) return true;
+    if (!tools.selectBaseRoot) return false;
+    // Manual groups only cover global tools. An ungrouped agent can have
+    // either CUA entry, or neither while the provider is reloading.
+    const names = view.visible.has(view.cuaTool) ? [view.cuaTool] : ['cua', 'cua_run_code'];
     try {
       // Skills precede ToolStep.capture(). Use the host's root guard so both
       // PTC bindings and native registrations use the policy refreshed above.
       return tools.callRoot(() => {
         const root = tools.selectBaseRoot(layer);
+        const selected = tools.selectRoot(layer);
         if (typeof root.bindings === 'function') {
-          return !root.bindings(layer).some(tool => tool.name === view.cuaTool);
+          // A host registry can withdraw the program while its bindings remain.
+          if (selected !== root && !offersPtcProgram(root, { declarations: selected.getAll(layer) })) return true;
+          return !root.bindings(layer).some(tool => names.includes(tool.name));
         }
-        return !tools.selectRoot(layer).get(view.cuaTool, layer);
+        return !names.some(name => selected.get(name, layer));
       });
     } catch {
       // An unavailable root must not expose CUA or break unrelated skills.
