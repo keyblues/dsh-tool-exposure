@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildToolIndex, resolveRolePolicy, roleEntryOf } from '../policy.js';
 import { readSessionPolicy, sessionPolicyPath, writeSessionPolicy } from '../session-policy.js';
 import { TAG, optionalService, liveAgents } from './services.js';
-import { promptListener, bindCuaSkillFilter } from './prompts.js';
+import { promptListener, bindCuaSkillFilter, hasPromptRestrictions } from './prompts.js';
 import { normalizeConfig } from './config.js';
 import { toolCatalogOf, discoverMcpServers } from './catalog.js';
 
@@ -288,7 +288,8 @@ function liftAllRestrictions(ctx) {
         continue;
       }
     }
-    if (readAgentState(agent, APPLIED)?.dispose) lifted++;
+    const filtersPrompt = readAgentState(agent, PROMPT_FILTER) && hasPromptRestrictions(readAgentState(agent, POLICY_VIEW));
+    if (readAgentState(agent, APPLIED)?.dispose || filtersPrompt) lifted++;
     releaseAgent(agent);
     setAgentState(agent, LEGACY, true);
     setAgentState(agent, POLICY_SNAPSHOT, undefined);

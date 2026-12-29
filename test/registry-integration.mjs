@@ -728,12 +728,17 @@ try {
           const initial = await assembleStep();
           assert.deepEqual(initial.tools.map(t => t.name), [loader]);
           assert.ok(renderPrompt(initial).includes('Library instructions.') && renderPrompt(initial).includes(loader));
-          Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({
+          const partialConfig = Host.normalizeConfig({
             roles: { reviewer: { mode: 'open', tools: { [loaded]: 'off' } } },
-          }), { force: true });
+          });
+          Host.applyAgentPolicy(promptRoot, mcpAgent, partialConfig, { force: true });
           const partialCatalog = renderPrompt(await assembleStep());
           assert.ok(!partialCatalog.includes('- lookup'), 'a hidden on-demand tool must not be advertised before loading');
           assert.ok(partialCatalog.includes('- status'), 'other on-demand tools remain available');
+          assert.equal(Host.liftAllRestrictions(promptRoot), 1, 'a filtered catalog alone counts as one restriction');
+          assert.ok(renderPrompt(await assembleStep()).includes('- lookup'), 'release restores the loader catalog');
+          assert.equal(Host.liftAllRestrictions(promptRoot), 0);
+          Host.applyAgentPolicy(promptRoot, mcpAgent, partialConfig, { force: true });
           await promptTools.get(loader, mcpAgent).execute({ tools: ['lookup'] }, { agent: mcpAgent });
           Host.applyAgentPolicy(promptRoot, mcpAgent, Host.normalizeConfig({}));
           assert.equal(promptTools.get(loaded, mcpAgent), undefined);

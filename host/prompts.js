@@ -141,9 +141,26 @@ export function deferredMcpTools(definition, server) {
   return text.split('\n').map(line => catalogTool(line, server)).filter(Boolean);
 }
 
+function hasHiddenLoaderTools(server, overrides) {
+  return overrides && Object.keys(overrides).some(name =>
+    overrides[name] === 'off' && name.startsWith('mcp__' + server + '__'));
+}
+
+// A manual allow list hides ungrouped MCP sections. A visible loader can
+// also have a restricted catalog before it registers any individual tools.
+export function hasPromptRestrictions(view) {
+  if (!view) return false;
+  if (view.mode === 'allow' || view.hideCuaPrompt) return true;
+  for (const [server, enabled] of view.serverPrompts ?? []) {
+    if (!enabled) return true;
+    if (view.serverTools?.get(server)?.includes('mcp__' + server + '__load_tools')
+      && hasHiddenLoaderTools(server, view.toolOverrides)) return true;
+  }
+  return false;
+}
+
 function filterLoaderCatalog(text, server, overrides) {
-  if (typeof text !== 'string' || !text || !overrides || !Object.keys(overrides).some(name =>
-    overrides[name] === 'off' && name.startsWith('mcp__' + server + '__'))) return text;
+  if (typeof text !== 'string' || !text || !hasHiddenLoaderTools(server, overrides)) return text;
   const lines = text.split('\n');
   let kept = 0;
   const filtered = lines.filter(line => {
