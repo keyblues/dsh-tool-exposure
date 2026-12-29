@@ -1449,6 +1449,10 @@ window.__ModuleLoader__.load({
           setNotice({ tone: 'error', text: fill(t('manageEmptyMatch'), { label: label === '' ? id : label }) });
           return;
         }
+        if (matchTooLong(match)) {
+          setNotice({ tone: 'error', text: t('manageMatchTooLong') });
+          return;
+        }
         updateDraft((current) => {
           const source = { label: label === '' ? id : label, match: match.join(', ') };
           const sources = {};
@@ -1841,11 +1845,14 @@ window.__ModuleLoader__.load({
       /* ----------------------------- 渲染 ----------------------------- */
 
       const addId = addForm === null ? '' : asText(addForm.id);
+      const addMatch = addForm === null ? [] : splitMatch(addForm.match);
+      const addMatchTooLong = addForm !== null && matchTooLong(addMatch);
       const addReady =
         addForm !== null &&
         SOURCE_ID_PATTERN.test(addId) &&
         !Object.prototype.hasOwnProperty.call(draft.sources, addId) &&
-        splitMatch(addForm.match).length > 0;
+        addMatch.length > 0 &&
+        !addMatchTooLong;
       const addHint =
         addForm === null || addReady
           ? ''
@@ -1855,7 +1862,9 @@ window.__ModuleLoader__.load({
               ? fill(t('manageInvalidId'), { id: addId })
               : Object.prototype.hasOwnProperty.call(draft.sources, addId)
                 ? t('manageDuplicateId')
-                : fill(t('manageEmptyMatch'), { label: asText(addForm.label) === '' ? addId : asText(addForm.label) });
+                : addMatch.length === 0
+                  ? fill(t('manageEmptyMatch'), { label: asText(addForm.label) === '' ? addId : asText(addForm.label) })
+                  : t('manageMatchTooLong');
 
       const visibleRoles = roles.filter((role) => `${role.id} ${role.displayName} ${role.displayDescription}`.toLowerCase().includes(roleQuery.trim().toLowerCase()));
       const roleCards = visibleRoles.map((role) => {
@@ -2526,7 +2535,6 @@ window.__ModuleLoader__.load({
                         value: source.match,
                         spellCheck: false,
                         disabled: locked,
-                        maxLength: 1024,
                         placeholder: t('manageMatchHint'),
                         onChange: (event) => changeSource(id, { match: event.target.value }),
                       }),
@@ -2615,7 +2623,6 @@ window.__ModuleLoader__.load({
                             value: addForm.match,
                             spellCheck: false,
                             disabled: locked,
-                            maxLength: 1024,
                             placeholder: t('manageMatchHint'),
                             onChange: (event) => editAddForm('match', event.target.value),
                           }),

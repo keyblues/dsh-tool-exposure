@@ -1974,6 +1974,56 @@ check('prototype role id: a newly discovered toString role can be edited and und
   if (componentProps.memory.snapshot.dirty) throw new Error('undo pinned a role override');
 });
 
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory(INVENTORY);
+click(buttonWith('管理工具组'));
+renderOnce();
+const rowMatchInput = nodesBy(node => node.type === 'input' && node.props.placeholder === '工具名或通配符（*）')[0];
+click(buttonWith('添加工具组'));
+renderOnce();
+const addFormNode = () => nodesBy(node => node.type === 'form' && hasClass(node, 'tx-addForm'))[0];
+const addFormInputs = () => {
+  const inputs = [];
+  walk(addFormNode(), item => { if (item.node?.type === 'input') inputs.push(item.node); });
+  return inputs;
+};
+check('manage match inputs: do not enforce the old 1024-char maxLength cap', () => {
+  if (rowMatchInput?.props.maxLength !== undefined || addFormInputs()[2]?.props.maxLength !== undefined) {
+    throw new Error('unexpected maxLength cap on match input');
+  }
+});
+addFormInputs()[0].props.onChange({ target: { value: 'long-group' } });
+addFormInputs()[1].props.onChange({ target: { value: 'Long' } });
+addFormInputs()[2].props.onChange({ target: { value: 'a'.repeat(257) } });
+renderOnce();
+const savesBeforeLong = writesSince(0).length;
+const addSubmit = () => nodesBy(node => node.type === 'button' && node.props.type === 'submit' && node.children.includes('添加'))[0];
+addFormNode().props.onSubmit({ preventDefault() {} });
+renderOnce();
+check('manage addForm: oversized match shows hint, disables submit, and blocks add', () => {
+  if (!texts().some(text => text.includes('匹配项过长'))) throw new Error('missing oversized match hint');
+  if (!addSubmit()?.props.disabled) throw new Error('submit button stayed enabled for oversized match');
+  if (componentProps.memory.snapshot.draft.sources['long-group'] !== undefined) throw new Error('oversized group was added');
+  if (writesSince(0).length !== savesBeforeLong) throw new Error('unexpected save request');
+});
+
+const fullMatch = Array.from({ length: 16 }, (_, i) => i.toString(16).repeat(256));
+addFormInputs()[2].props.onChange({ target: { value: [...fullMatch, 'x'].join(', ') } });
+renderOnce();
+check('manage addForm: a total of 4097 characters is rejected even if every item fits', () => {
+  if (!addSubmit()?.props.disabled) throw new Error('oversized total accepted');
+});
+addFormInputs()[2].props.onChange({ target: { value: fullMatch.join(', ') } });
+renderOnce();
+check('manage addForm: 4096 characters excluding commas and whitespace are accepted', () => {
+  if (addSubmit()?.props.disabled !== false) throw new Error('valid match blocked');
+  addFormNode().props.onSubmit({ preventDefault() {} });
+  renderOnce();
+  const added = componentProps.memory.snapshot.draft.sources['long-group'];
+  if (added?.match !== fullMatch.join(', ')) throw new Error('valid match was truncated');
+});
+
 for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
 activePanelId = 'dsh-tool-exposure';
 for (const cleanup of cleanups.toReversed()) cleanup();
