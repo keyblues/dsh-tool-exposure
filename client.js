@@ -1274,7 +1274,7 @@ window.__ModuleLoader__.load({
       // Undoing the last edit on an inherited role must not silently pin
       // its mode. Explicitly configured roles keep their own baseline.
       const withRole = (current, roleId, entry) => {
-        const original = baseline?.roles[roleId];
+        const original = baseline ? roleEntryOf(baseline, roleId) : null;
         const fallback = current.unlisted === 'closed' ? 'allow' : 'open';
         const roles = { ...current.roles };
         if (!original?.configured && entry.mode === fallback
@@ -1290,7 +1290,7 @@ window.__ModuleLoader__.load({
       const changeMode = (roleId, mode) => {
         const nextMode = mode === 'allow' ? 'allow' : 'open';
         updateDraft((current) => {
-          const stored = current.roles[roleId];
+          const stored = roleEntryOf(current, roleId);
           const configured = isObject(stored) && stored.configured === true;
           const fallback = current.unlisted === 'closed' ? 'allow' : 'open';
           // 未配置的角色点「已选中的默认项」不应物化配置，否则会悄悄脱离全局默认。
@@ -1548,15 +1548,16 @@ window.__ModuleLoader__.load({
           // A failed preset mount only has a fallback catalog. Neither a
           // temporary role restriction nor manual mode proves an uninstall.
           if (configured && role.catalogComplete && !role.broken && !matchProblem) {
+            const baseRole = baseline ? roleEntryOf(baseline, role.id) : null;
             for (const [key, value] of Object.entries(overrides.groups)) {
-              if (baseline?.roles[role.id]?.groups[key] !== value) continue;
+              if (baseRole?.groups?.[key] !== value) continue;
               if (Object.hasOwn(draft.sources, key) || known.groups.has(key)) continue;
               if (draft.discovery || !key.startsWith('@')) {
                 inactive.push({ roleId: role.id, field: 'groups', key, value });
               }
             }
             for (const [key, value] of Object.entries(overrides.tools)) {
-              if (baseline?.roles[role.id]?.tools[key] !== value) continue;
+              if (baseRole?.tools?.[key] !== value) continue;
               if (known.hasTool(key)) continue;
               inactive.push({ roleId: role.id, field: 'tools', key, value });
             }
@@ -1755,8 +1756,9 @@ window.__ModuleLoader__.load({
         updateDraft((current) => {
           const roles = { ...current.roles };
           for (const { roleId, field, key, value } of items) {
-            if (roles[roleId]?.[field]?.[key] !== value) continue;
-            if (roles[roleId] === current.roles[roleId]) roles[roleId] = ensureRoleEntry(current, roleId);
+            const target = Object.hasOwn(roles, roleId) ? roles[roleId] : null;
+            if (!target || target[field]?.[key] !== value) continue;
+            if (target === roleEntryOf(current, roleId)) roles[roleId] = ensureRoleEntry(current, roleId);
             delete roles[roleId][field][key];
           }
           return { ...current, roles };
@@ -2105,7 +2107,7 @@ window.__ModuleLoader__.load({
 
       const activeName = activeRole === null ? '' : activeRole.displayName;
       const activeMode = activeView === null ? 'open' : activeView.mode;
-      const legacyOfficial = draft.discovery && draft.roles[selectedRole]?.groups?.['@official'];
+      const legacyOfficial = draft.discovery && roleEntryOf(draft, selectedRole)?.groups?.['@official'];
       const headerStatus = busy === 'save' ? t('saving')
         : busy === 'resetConfig' ? t('resettingConfig')
         : busy === 'rescan' ? t('rescanning') : dirty ? t('unsaved') : t('intro');

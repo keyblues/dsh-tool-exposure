@@ -1909,6 +1909,71 @@ check('renameForm: after save and rescan, deleting while renaming does not leave
   }
 });
 
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+const protoRoleInventory = await Host.buildInventory({
+  baseUrl: 'file:///profile/package.json',
+  tools: {
+    toolCatalog: () => [{ name: 'read', description: 'Read', provider: { plugin: '@deepseek-ai/dsh-tool-files', official: true } }],
+    presetToolCatalog: async () => [{ name: 'read', description: 'Read', provider: { plugin: '@deepseek-ai/dsh-tool-files', official: true } }],
+  },
+  get(name) {
+    if (name === 'agentPresets') return { list: async () => [{ id: 'toString', order: 1, name: 'ToString Role' }] };
+    if (name === 'configEditor') return { edit() {}, entries: () => [{ options: { id: Host.ROW_ID } }] };
+    return undefined;
+  },
+}, Host.normalizeConfig({ roles: { toString: { mode: 'open', groups: { old_group: 'off' } } } }));
+await mountInventory(protoRoleInventory);
+check('prototype role id: toString loads inactive rules safely', () => {
+  if (unmatched().length !== 1) throw new Error('expected one inactive rule for toString role');
+});
+click(namedSwitch('DSH 基础工具 ·'));
+renderOnce();
+click(namedSwitch('DSH 基础工具 ·'));
+renderOnce();
+click(buttonWith('移除规则'));
+renderOnce();
+click(currentSaveButton());
+await settle();
+check('prototype role id: toString can be edited, undone, cleaned, and saved without throwing', () => {
+  const saved = lastSavedDraft();
+  if (!Object.hasOwn(saved.roles, 'toString') || Object.keys(saved.roles.toString.groups).length !== 0) {
+    throw new Error('toString role did not save cleanly: ' + JSON.stringify(saved.roles));
+  }
+});
+
+// A save copies roles through JSON. A same-version background scan keeps
+// that plain object even when a new preset arrives after the save.
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+await mountInventory(await automaticInventory({ reviewer: automaticCatalogs.reviewer }));
+click(namedSwitch('DSH 基础工具 ·'));
+renderOnce();
+const withLateRole = await automaticInventory({
+  reviewer: automaticCatalogs.reviewer, toString: automaticCatalogs.reviewer,
+}, Host.normalizeConfig({ roles: { reviewer: { mode: 'open', groups: { '@official/core': 'off' } } } }));
+saveResult = { status: 200, body: { ok: true, saved: true, configVersion: withLateRole.configVersion } };
+click(currentSaveButton());
+await settle();
+saveResult = null;
+currentInventory = withLateRole;
+windowListeners.get('focus')();
+await settle();
+click(nodesBy(node => hasClass(node, 'tx-roleCard')).at(-1));
+renderOnce();
+check('prototype role id: a newly discovered toString role can be edited and undone', () => {
+  const state = componentProps.memory.snapshot;
+  if (state.selectedRole !== 'toString' || Object.hasOwn(state.baseline.roles, 'toString')) {
+    throw new Error('expected a new role absent from the saved baseline');
+  }
+  click(namedSwitch('DSH 基础工具 ·'));
+  renderOnce();
+  if (!componentProps.memory.snapshot.dirty) throw new Error('edit lost');
+  click(namedSwitch('DSH 基础工具 ·'));
+  renderOnce();
+  if (componentProps.memory.snapshot.dirty) throw new Error('undo pinned a role override');
+});
+
 for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
 activePanelId = 'dsh-tool-exposure';
 for (const cleanup of cleanups.toReversed()) cleanup();
