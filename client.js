@@ -1405,6 +1405,7 @@ window.__ModuleLoader__.load({
         ) {
           return;
         }
+        setRenameForm((current) => (current?.id === id ? null : current));
         updateDraft((current) => {
           const sources = { ...current.sources };
           delete sources[id];

@@ -1868,6 +1868,47 @@ check('resetRole: resetting an originally configured role marks the draft dirty'
   if (currentSaveButton().props.disabled || !texts().includes('有未保存的修改')) throw new Error('configured reset did not dirty draft');
 });
 
+componentProps.memory.snapshot = null;
+componentProps.memory.awaitingSnapshot = null;
+const renameBase = { ...INVENTORY, configVersion: '1'.repeat(64) };
+const renameSaved = {
+  ...renameBase,
+  configVersion: '2'.repeat(64),
+  sources: renameBase.sources.filter(source => source.id !== 'fofatoto'),
+  roles: renameBase.roles.map(role => role.id === 'asset-expert' ? { ...role, groups: {}, tools: {} } : role),
+};
+await mountInventory(renameBase);
+click(buttonWith('管理工具组'));
+renderOnce();
+click(nodesBy(node => hasClass(node, 'tx-manageRow'))[0] && nodesBy(node => node.type === 'button' && node.children.includes('改名'))[0]);
+renderOnce();
+const renameInput = () => nodesBy(node => node.type === 'input' && hasClass(node, 'tx-renameInput'))[0];
+if (renameInput()) renameInput().props.onChange({ target: { value: 'renamed' } });
+renderOnce();
+click(nodesBy(node => node.type === 'button' && hasClass(node, 'tx-btnDanger') && node.children.includes('删除'))[0]);
+renderOnce();
+check('renameForm: deleting a group while renaming clears the rename form', () => {
+  if (renameInput()) throw new Error('rename input remained after deleting its group');
+});
+saveResult = { status: 200, body: { ok: true, saved: true, appliedTo: 'new-sessions', configVersion: '2'.repeat(64) } };
+currentInventory = renameSaved;
+click(currentSaveButton());
+await settleLong(960);
+saveResult = null;
+const externalConfirmCalls = [];
+const originalConfirm = globalThis.window.confirm;
+globalThis.window.confirm = (msg) => { externalConfirmCalls.push(msg); return false; };
+currentInventory = { ...renameSaved, configVersion: '3'.repeat(64) };
+settingsChanged('ui-settings');
+await settleLong(320);
+globalThis.window.confirm = originalConfirm;
+check('renameForm: after save and rescan, deleting while renaming does not leave editing stuck', () => {
+  if (externalConfirmCalls.length || texts().some(text => text.includes('配置已在别处更新'))
+    || componentProps.memory.snapshot.configVersion !== '3'.repeat(64)) {
+    throw new Error('stale renameForm kept editor locked in editing mode');
+  }
+});
+
 for (const slot of hookSlots) if (typeof slot?.cleanup === 'function') slot.cleanup();
 activePanelId = 'dsh-tool-exposure';
 for (const cleanup of cleanups.toReversed()) cleanup();
