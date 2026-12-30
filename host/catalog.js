@@ -135,12 +135,17 @@ async function listRoles(ctx, diagnostics = []) {
     console.warn(`${TAG} agentPresets.list() failed: ${error instanceof Error ? error.message : String(error)}`);
     return [];
   }
-  // isDefault 只由 remoteExportList() 提供（list() 的字段集里没有它）。
+  // list() includes presets that old sessions can still use even when the
+  // new-session picker omits them. Never create a role from a picker alias.
   const defaults = new Set();
+  let unavailable;
+  let legacyIds;
   if (typeof presets.remoteExportList === 'function') {
     try {
       const exported = await presets.remoteExportList();
       const exportedRows = exported && Array.isArray(exported.presets) ? exported.presets : [];
+      if (isObject(exported?.unavailable)) unavailable = exported.unavailable;
+      if (Array.isArray(exported?.legacyIds)) legacyIds = new Set(exported.legacyIds);
       for (const row of exportedRows) {
         if (isObject(row) && typeof row.id === 'string' && row.isDefault === true) defaults.add(row.id);
       }
@@ -167,6 +172,8 @@ async function listRoles(ctx, diagnostics = []) {
       description: typeof row.description === 'string' ? row.description : undefined,
       order: typeof row.order === 'number' && Number.isFinite(row.order) ? row.order : null,
       isDefault: defaults.has(id),
+      ...(unavailable?.[id]?.id === id ? { hiddenFromPicker: true } : {}),
+      ...(legacyIds?.has(id) ? { legacy: true } : {}),
       broken: typeof row.broken === 'string' ? row.broken : null,
     });
   }
@@ -348,6 +355,8 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
       name: role.name,
       description: role.description,
       isDefault: role.isDefault,
+      ...(role.hiddenFromPicker ? { hiddenFromPicker: true } : {}),
+      ...(role.legacy ? { legacy: true } : {}),
       broken: role.broken,
       catalogComplete: role.catalogComplete,
       ...(role.rootRestricted ? { rootRestricted: true } : {}),

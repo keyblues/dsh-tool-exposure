@@ -331,6 +331,13 @@ export function apply(ctx) {
     assert.equal(inventory.roles.find((role) => role.id === 'standard').name, undefined);
     assert.equal(inventory.roles.find((role) => role.id === 'review-assistant').name, '评审助手');
     assert.deepEqual(inventory.sources, []);
+    if (candidateActive && cli.version.startsWith('0.4.1')) {
+      assert.deepEqual(inventory.roles.filter(role => role.isDefault).map(role => role.id), ['ptc']);
+      assert.deepEqual(inventory.roles.filter(role => role.hiddenFromPicker).map(role => role.id), ['standard', 'minimal']);
+      assert.deepEqual(inventory.roles.filter(role => role.legacy).map(role => role.id), ['standard']);
+      assert.ok(!inventory.roles.some(role => role.id === 'cordis'));
+      console.log('PASS profile: Agent Mode is the default and hidden presets keep their identities');
+    }
     if (candidateActive) {
       const response = await fetch(origin + routePath + '/inventory', {
         headers: { ...headers, 'x-dsh-tool-exposure-catalog': 'refs-v1' },

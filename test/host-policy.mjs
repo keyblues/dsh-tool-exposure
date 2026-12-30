@@ -907,6 +907,27 @@ check('buildInventory: preserve missing preset metadata for Client localization'
   eq(wire.id, 'b', 'stable preset identity is unchanged');
 });
 
+const sessionModes = {
+  list: async () => [{ id: 'ptc', order: 1 }, { id: 'standard', order: 2 }, { id: 'minimal', order: 3 }],
+  remoteExportList: async () => ({
+    presets: [{ id: 'ptc', isDefault: true }], legacyIds: ['standard', 'cordis'], legacyEnabled: false,
+    unavailable: { standard: { id: 'standard' }, minimal: { id: 'minimal' }, cordis: { id: 'standard' } },
+  }),
+};
+const modesInventory = await T.buildInventory({
+  tools: fakeHostTools(),
+  get: name => name === 'agentPresets' ? sessionModes : undefined,
+}, T.normalizeConfig({ roles: { cordis: { mode: 'allow' }, standard: { mode: 'open' } } }));
+check('buildInventory: keep hidden presets editable without copying a retired alias onto its replacement', () => {
+  const { roles, orphanRoles } = modesInventory;
+  eq(roles.map(role => role.id), ['ptc', 'standard', 'minimal'], 'declared presets only');
+  eq(roles.filter(role => role.isDefault).map(role => role.id), ['ptc'], 'agent mode is the default');
+  eq(roles.filter(role => role.legacy).map(role => role.id), ['standard'], 'legacy mode id');
+  eq(roles.filter(role => role.hiddenFromPicker).map(role => role.id), ['standard', 'minimal'], 'picker omissions');
+  eq(roles[1].mode, 'open', 'standard keeps its own rule');
+  eq(orphanRoles.cordis.mode, 'allow', 'creator rule stays available for a future declaration');
+});
+
 const cuaBundle = '@deepseek-ai/dsh-cua-bundle';
 const cuaService = '@deepseek-ai/dsh-cua';
 async function cuaInventory(metaOf) {

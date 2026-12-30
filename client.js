@@ -296,6 +296,8 @@ window.__ModuleLoader__.load({
         roleMeta: '{mode} · {visible}/{managed} visible',
         roleUnconfigured: 'not configured',
         roleDefault: 'default',
+        roleHidden: 'Not listed',
+        roleHiddenHint: 'This preset is hidden in the new session picker. You can still edit its tool rules.',
         roleBroken: 'activation failed',
         roleReset: 'Use global default',
         roleResetHint: 'Remove this role entry and inherit the global default again.',
@@ -307,6 +309,10 @@ window.__ModuleLoader__.load({
         presetChatDescription: 'A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.',
         presetPtcName: 'PTC mode',
         presetPtcDescription: 'All Standard mode capabilities, with programmatic tool calling for batch processing and result analysis.',
+        presetAgentName: 'Agent Mode',
+        presetAgentDescription: 'Work with code, documents and data using tools through run_code.',
+        presetLegacyName: 'Legacy mode',
+        presetLegacyDescription: 'Call individual tools directly to work with files, commands and web search.',
         presetMinimalName: 'Minimal mode',
         presetMinimalDescription: 'Use terminal commands and image reading with context compaction to test basic capabilities.',
         presetCordisName: 'Creator mode',
@@ -452,6 +458,8 @@ window.__ModuleLoader__.load({
         roleMeta: '{mode} · 可见 {visible}/{managed}',
         roleUnconfigured: '未配置',
         roleDefault: '默认',
+        roleHidden: '未列出',
+        roleHiddenHint: '新建会话时的选择器隐藏了此预设，仍可编辑它的工具规则。',
         roleBroken: '激活失败',
         roleReset: '恢复全局默认',
         roleResetHint: '删除本角色条目，重新继承全局默认。',
@@ -463,6 +471,10 @@ window.__ModuleLoader__.load({
         presetChatDescription: '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
         presetPtcName: 'PTC 模式',
         presetPtcDescription: '包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。',
+        presetAgentName: '智能体模式',
+        presetAgentDescription: '通过 run_code 调用工具，处理代码、文档和数据。',
+        presetLegacyName: '传统模式',
+        presetLegacyDescription: '直接调用各项工具，处理文件、执行命令和搜索网页。',
         presetMinimalName: '极简模式',
         presetMinimalDescription: 'Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。',
         presetCordisName: '创造模式',
@@ -619,18 +631,23 @@ window.__ModuleLoader__.load({
       ['minimal', 'presetMinimal'], ['cordis', 'presetCordis'],
     ]);
 
-    function roleDisplayText(role) {
-      const prefix = role.name === undefined ? BUILT_IN_PRESET_COPY.get(role.id) : undefined;
-      const translatePreset = (key) => {
-        try {
-          const value = presetTranslateFn?.(key);
-          if (typeof value === 'string' && value !== '' && value !== key) return value;
-        } catch { /* A custom profile may omit the official preset UI dictionaries. */ }
-        return t(key);
-      };
+    function presetText(key) {
+      try {
+        const value = presetTranslateFn?.(key);
+        if (typeof value === 'string' && value !== '' && value !== key) return value;
+      } catch { /* A custom profile may omit the official preset UI dictionaries. */ }
+    }
+
+    function roleDisplayText(role, agentMode) {
+      // 0.4.1 keeps ptc and standard as policy ids. A declared cordis is
+      // now user-defined, and standard still uses the Host's original keys.
+      let prefix = role.name === undefined ? BUILT_IN_PRESET_COPY.get(role.id) : undefined;
+      if (agentMode && prefix === 'presetPtc') prefix = 'presetAgent';
+      if (agentMode && prefix === 'presetCordis') prefix = undefined;
+      const fallback = agentMode && prefix === 'presetStandard' ? 'presetLegacy' : prefix;
       return {
-        displayName: prefix === undefined ? asText(role.name) || role.id : translatePreset(prefix + 'Name'),
-        displayDescription: prefix === undefined ? asText(role.description) : translatePreset(prefix + 'Description'),
+        displayName: prefix === undefined ? asText(role.name) || role.id : presetText(prefix + 'Name') ?? t(fallback + 'Name'),
+        displayDescription: prefix === undefined ? asText(role.description) : presetText(prefix + 'Description') ?? t(fallback + 'Description'),
       };
     }
 
@@ -1592,9 +1609,11 @@ window.__ModuleLoader__.load({
         : inventory?.readonlyReason === 'missing_entry' ? t('missingEntry') : t('readonlyHint');
       const locked = busy !== '' || !editable;
       const problems = policies?.problems ?? '';
-      const roles = (inventory !== null && Array.isArray(inventory.roles) ? inventory.roles : []).filter(
+      const roster = (inventory !== null && Array.isArray(inventory.roles) ? inventory.roles : []).filter(
         (role) => isObject(role) && typeof role.id === 'string' && role.id !== '',
-      ).map((role) => ({ ...role, ...roleDisplayText(role) }));
+      );
+      const agentMode = !!presetText('presetAgentName') || roster.some(role => role.legacy);
+      const roles = roster.map((role) => ({ ...role, ...roleDisplayText(role, agentMode) }));
       const diagnostics = inventory !== null && Array.isArray(inventory.diagnostics) ? inventory.diagnostics : [];
       const activeRole = selectedRole !== '' ? roles.find((role) => role.id === selectedRole) || null : null;
       const activeView = activeRole !== null && view !== null ? view.roles[activeRole.id] || null : null;
@@ -1892,6 +1911,7 @@ window.__ModuleLoader__.load({
             { className: 'tx-roleHead' },
             h('span', { className: 'tx-roleName', title: roleName }, roleName),
             role.isDefault === true ? h('span', { className: 'tx-tag' }, t('roleDefault')) : null,
+            role.hiddenFromPicker ? h('span', { className: 'tx-tag', title: t('roleHiddenHint') }, t('roleHidden')) : null,
             role.broken ? h('span', { className: 'tx-tag tx-tagDanger', title: role.broken }, t('roleBroken')) : null,
           ),
           h('code', { className: 'tx-roleId', title: role.id }, role.id),

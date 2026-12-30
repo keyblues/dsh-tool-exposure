@@ -993,7 +993,34 @@ check('preset display: language changes localize built-ins while custom metadata
     throw new Error('automatic group names did not follow the locale change');
   }
 });
+const modesInventory = { ...displayInventory, roles: displayInventory.roles.map(role => ({
+  ...role, legacy: role.id === 'standard', hiddenFromPicker: ['standard', 'minimal'].includes(role.id),
+})) };
+await mountInventory(modesInventory);
+check('session modes: missing host dictionaries use modern labels while keeping custom cordis distinct', () => {
+  const list = texts();
+  if (!list.includes('Agent Mode') || !list.includes('Legacy mode') || list.includes('Creator mode')) {
+    throw new Error('wrong session mode labels');
+  }
+  if (list.filter(text => text === 'Not listed').length !== 2) throw new Error('missing picker status');
+});
 document.documentElement.lang = 'zh-CN';
+ctx.locale.register('settings.agentPreset', { zh: {
+  presetAgentName: '宿主智能体模式', presetAgentDescription: '宿主智能体说明',
+  presetStandardName: '传统模式', presetPtcName: '旧版 PTC 模式',
+} });
+renderOnce();
+check('session modes: new locale keys replace the PTC label without changing ids or saved rules', () => {
+  const list = texts();
+  for (const label of ['宿主智能体模式', '宿主智能体说明', '传统模式', 'ptc', 'standard', '未列出']) {
+    if (!list.includes(label)) throw new Error('missing label: ' + label);
+  }
+  if (list.includes('旧版 PTC 模式') || currentSaveButton().props.disabled !== true) throw new Error('stale name or dirty draft');
+  roleSearchInput().props.onChange({ target: { value: '智能体' } });
+  renderOnce();
+  if (nodesBy(node => hasClass(node, 'tx-roleCard')).length !== 1 || !texts().includes('ptc')) throw new Error('new mode name is not searchable');
+});
+ctx.locale.register('settings.agentPreset', {});
 
 const restrictedInventory = await Host.buildInventory({
   tools: {
