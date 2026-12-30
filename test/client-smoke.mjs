@@ -1004,6 +1004,32 @@ check('session modes: missing host dictionaries use modern labels while keeping 
   }
   if (list.filter(text => text === 'Not listed').length !== 2) throw new Error('missing picker status');
 });
+// The 0.4.1 picker omits both legacyIds and legacyEnabled when the last
+// legacy preset is replaced. Neither the selected default nor locale is a version signal.
+const customModes = await Host.buildInventory({
+  tools: { toolCatalog: () => [], presetToolCatalog: async () => [] },
+  get(name) {
+    if (name === 'agentPresets') return {
+      config: { legacyEnabled: { get: () => false } },
+      list: () => [{ id: 'standard' }, { id: 'ptc' }, { id: 'cordis', description: '团队创作说明' }],
+      remoteExportList: () => ({ presets: [{ id: 'standard', isDefault: true }] }),
+    };
+  },
+}, Host.normalizeConfig({}), { compact: true });
+ctx.locale.register('settings.agentPreset', {});
+await mountInventory(JSON.parse(JSON.stringify(customModes)));
+for (const [lang, agent, legacy] of [['en', 'Agent Mode', 'Legacy mode'], ['zh-CN', '智能体模式', '传统模式']]) {
+  document.documentElement.lang = lang;
+  renderOnce();
+  check('session modes: custom roster without legacy rows or preset dictionary in ' + lang, () => {
+    const labels = nodesBy(node => hasClass(node, 'tx-roleName')).map(node => node.children.join(''));
+    for (const label of [agent, legacy, 'cordis']) {
+      if (!labels.includes(label)) throw new Error('missing custom roster label: ' + label);
+    }
+    if (!texts().includes('团队创作说明')) throw new Error('custom cordis description was replaced');
+  });
+}
+await mountInventory(modesInventory);
 document.documentElement.lang = 'zh-CN';
 ctx.locale.register('settings.agentPreset', { zh: {
   presetAgentName: '宿主智能体模式', presetAgentDescription: '宿主智能体说明',

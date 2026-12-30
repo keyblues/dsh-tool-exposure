@@ -28,6 +28,8 @@
 
 「未列出」表示宿主在新建会话选择器中隐藏了该预设。插件保留它的设置入口。仅在 DSH 界面关闭聊天模式时，宿主仍可能列出 `chat`。
 
+在 `0.4.1-alpha.1` 的自定义档案中，即使未加载宿主的模式文案或没有预设标记为传统模式，页面也按新版显示内置模式。自定义 `cordis` 未填写名称时，页面显示其 ID 和你填写的说明。
+
 **恢复创造模式的旧会话或定时任务前，请先核对工具限制。** 插件按 DSH 实际绑定的预设读取会话快照，保留原来的 `cordis` 配置，不会把它并入 `standard`。如果两者需要不同的限制，可按 [DSH 会话模式迁移指南](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/docs/upgrade-guide/v0.4.1-alpha.1/session-modes/guide.zh.md) 恢复自定义 `cordis` 预设。保存新规则后请新建会话验证。
 
 ![智能体模式下展开自动电脑操作，传统模式与极简模式仍可编辑](images/session-modes-0.4.1.png)

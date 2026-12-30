@@ -341,8 +341,12 @@ export function apply(ctx) {
     assert.equal(inventory.roles.find((role) => role.id === 'standard').name, undefined);
     assert.equal(inventory.roles.find((role) => role.id === 'review-assistant').name, '评审助手');
     assert.deepEqual(inventory.sources, []);
-    if (candidateActive && cli.version.startsWith('0.4.0-')) verifyDefaultRole(inventory, 'standard');
+    if (candidateActive && cli.version.startsWith('0.4.0-')) {
+      assert.ok(!inventory.agentMode);
+      verifyDefaultRole(inventory, 'standard');
+    }
     if (candidateActive && cli.version.startsWith('0.4.1')) {
+      assert.equal(inventory.agentMode, true);
       verifyDefaultRole(inventory, 'ptc');
       assert.deepEqual(inventory.roles.filter(role => role.hiddenFromPicker).map(role => role.id), ['standard', 'minimal']);
       assert.deepEqual(inventory.roles.filter(role => role.legacy).map(role => role.id), ['standard']);

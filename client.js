@@ -1612,7 +1612,7 @@ window.__ModuleLoader__.load({
       const roster = (inventory !== null && Array.isArray(inventory.roles) ? inventory.roles : []).filter(
         (role) => isObject(role) && typeof role.id === 'string' && role.id !== '',
       );
-      const agentMode = !!presetText('presetAgentName') || roster.some(role => role.legacy);
+      const agentMode = inventory?.agentMode === true || !!presetText('presetAgentName') || roster.some(role => role.legacy);
       const roles = roster.map((role) => ({ ...role, ...roleDisplayText(role, agentMode) }));
       const diagnostics = inventory !== null && Array.isArray(inventory.diagnostics) ? inventory.diagnostics : [];
       const activeRole = selectedRole !== '' ? roles.find((role) => role.id === selectedRole) || null : null;

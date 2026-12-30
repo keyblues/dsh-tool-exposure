@@ -421,6 +421,9 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   return {
     ok: true,
     rowId: ROW_ID,
+    // 0.4.1 omits legacyIds from the picker when no legacy preset remains.
+    // The registry still exposes its legacy switch regardless of its value.
+    ...(presets?.config?.legacyEnabled !== undefined ? { agentMode: true } : {}),
     configVersion: configVersion(config),
     discovery: config.discovery,
     unlisted: config.unlisted,
