@@ -22,6 +22,10 @@ function responseCookies(response) {
   return response.headers.getSetCookie().map((cookie) => cookie.split(';', 1)[0]).join('; ');
 }
 
+function verifyDefaultRole(inventory, expected) {
+  assert.deepEqual(inventory.roles.filter(role => role.isDefault).map(role => role.id), [expected]);
+}
+
 async function verifyRouteAuthentication({ origin, launchUrl, headers }) {
   const writes = ['/save', '/reset-config', '/reset', '/debug/apply'];
   for (const [method, path] of [['GET', '/inventory'], ...writes.map(path => ['POST', path])]) {
@@ -337,8 +341,9 @@ export function apply(ctx) {
     assert.equal(inventory.roles.find((role) => role.id === 'standard').name, undefined);
     assert.equal(inventory.roles.find((role) => role.id === 'review-assistant').name, '评审助手');
     assert.deepEqual(inventory.sources, []);
+    if (candidateActive && cli.version.startsWith('0.4.0-')) verifyDefaultRole(inventory, 'standard');
     if (candidateActive && cli.version.startsWith('0.4.1')) {
-      assert.deepEqual(inventory.roles.filter(role => role.isDefault).map(role => role.id), ['ptc']);
+      verifyDefaultRole(inventory, 'ptc');
       assert.deepEqual(inventory.roles.filter(role => role.hiddenFromPicker).map(role => role.id), ['standard', 'minimal']);
       assert.deepEqual(inventory.roles.filter(role => role.legacy).map(role => role.id), ['standard']);
       assert.ok(!inventory.roles.some(role => role.id === 'cordis'));
@@ -613,7 +618,7 @@ export function apply(ctx) {
         const role = id => inventory.roles.find(row => row.id === id);
         assert.deepEqual(role('standard').groups, drafts[0].roles.standard.groups);
         if (!migrateModes) return;
-        assert.equal(role('ptc').isDefault, agentMode);
+        verifyDefaultRole(inventory, agentMode ? 'ptc' : 'standard');
         assert.equal(role('ptc').mode, 'allow');
         assert.deepEqual(role('ptc').groups, drafts[0].roles.ptc.groups);
         assert.equal(Boolean(role('cordis')), !agentMode);
