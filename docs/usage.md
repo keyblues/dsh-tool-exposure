@@ -15,6 +15,23 @@
 
 窄屏下，角色列表会移到工具清单上方。左右滑动可切换角色，点击角色后，概览会显示该角色的完整 ID、可见数和隐藏数。[查看窄屏实拍](images/tool-exposure-narrow.jpg)
 
+### DSH 0.4.1 的会话模式
+
+在 `0.4.1-alpha.1` 的默认配置中，新会话使用「智能体模式」。切换 DSH 版本时，请按角色卡片上的 ID 核对规则。
+
+| 预设 ID | 旧版名称 | 升级后如何使用 |
+| --- | --- | --- |
+| `ptc` | PTC 模式 | 现在叫「智能体模式」。模型通过 `run_code` 调用可见的工具，沿用 `ptc` 规则。 |
+| `standard` | 标准模式 | 现在叫「传统模式」。默认不在新建会话选择器中显示，已有会话仍能使用。 |
+| `minimal` | 极简模式 | 默认从选择器隐藏，仍可查看和调整规则。 |
+| `cordis` | 创造模式 | 宿主移除了内置预设。没有同名自定义预设时，旧会话按 `standard` 运行。 |
+
+「未列出」表示宿主在新建会话选择器中隐藏了该预设。插件保留它的设置入口。仅在 DSH 界面关闭聊天模式时，宿主仍可能列出 `chat`。
+
+**恢复创造模式的旧会话或定时任务前，请先核对工具限制。** 插件按 DSH 实际绑定的预设读取会话快照，保留原来的 `cordis` 配置，不会把它并入 `standard`。如果两者需要不同的限制，可按 [DSH 会话模式迁移指南](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/docs/upgrade-guide/v0.4.1-alpha.1/session-modes/guide.zh.md) 恢复自定义 `cordis` 预设。保存新规则后请新建会话验证。
+
+![智能体模式下展开自动电脑操作，传统模式与极简模式仍可编辑](images/session-modes-0.4.1.png)
+
 ## 查找工具和 MCP
 
 点击分区标题可折叠或展开该分区。折叠不会更改权限。搜索时会临时展开匹配结果，清空搜索后恢复原先的展开状态。
@@ -34,7 +51,13 @@
 
 启用官方「会话搜索」扩展后，可以整组关闭模型查询历史会话的工具，也可以只放行某一项。例如只开启 `session_event_read` 时，查询说明只列出这一项。全部关闭后，整段说明会移除。这里的设置不影响用户在侧边栏手动搜索会话。
 
-在 DSH `0.4.0-rc.1` 中，切换角色后，内置的 `computer-use` 技能随当前可用的电脑操作工具更新。使用手工分组时也会检查宿主是否提供该工具。在 PTC 模式下，宿主须同时提供程序入口和 `cua` 绑定。项目自定义的同名技能不受影响。
+### 电脑操作
+
+在 DSH `0.4.0-rc.1` 和 `0.4.0-rc.2` 中，启用自动电脑操作后，标准模式通常提供 `cua_run_code`，PTC 模式提供 `cua`。在 `0.4.1-alpha.1` 中，宿主按预设注册电脑操作。智能体模式通常通过 `run_code` 调用 `tools.cua`，传统模式提供 `cua_run_code`，聊天和极简模式默认都不提供。未绑定预设的 Agent 仍使用宿主提供的默认工具。
+
+如果自定义预设或自行覆盖过的内置预设缺少电脑操作，请检查宿主是否已启用电脑操作，并核对预设的 `config.plugins` 中是否启用了 `@deepseek-ai/dsh-tool-cua`。通过 `exposedTool` 选择 `cua` 或 `cua_run_code`。平台提供方设置了 `agentPreset: false` 时只提供原始的 `cua`。[查看官方配置示例](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/docs/upgrade-guide/v0.4.1-alpha.1/cua-preset-tools/guide.zh.md)
+
+切换角色后，内置的 `computer-use` 技能随当前可用的电脑操作工具更新。使用手工分组时也会检查宿主是否提供该工具。在 PTC 模式下，宿主须同时提供程序入口和相应绑定。隐藏电脑操作会一并隐藏它的说明和内置技能。项目自定义的同名技能不受影响。
 
 ## MCP 提示词同步隐藏
 
@@ -109,19 +132,22 @@ DSH 0.3 和 0.4 会为同一会话增量更新系统提示词。当本轮规则�
 
 ### 升级到 DSH 0.4
 
-在 `0.4.0-rc.1` 或 `0.4.0-alpha.1` 上，先备份上面列出的文件，等任务结束后退出对应的 DSH。Web 使用目标版本的 CLI，桌面端使用该版本自带的 CLI 并把 `web` 换成 `desktop`。
+先备份上面列出的文件，保存各窗口的草稿，等任务结束后退出对应的 DSH。Web 使用目标版本的 CLI，桌面端使用该版本自带的 CLI 并把 `web` 换成 `desktop`。DSH `0.4.0-alpha.1`、`0.4.0-rc.1` 和 `0.4.0-rc.2` 可以安装已发布的插件。
 
 ```sh
 dsh plugin --profile web add dsh-tool-exposure@1.6.2
 ```
 
-如果已有本地归档，也可以在归档所在目录用 PowerShell 安装。
+**DSH `0.4.1-alpha.1` 的适配尚未随 npm `1.6.2` 发布。** 测试当前源码时，先在仓库根目录生成归档。源码版本号仍为 `1.6.2`，请在独立目录中打包，避免和旧归档混用。
 
 ```powershell
-$archive = (Resolve-Path .\dsh-tool-exposure-1.6.2.tgz).Path
+$dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("dsh-plugin-" + [guid]::NewGuid()))
+npm run check:pack
+npm pack --pack-destination $dir.FullName
+$archive = (Get-ChildItem $dir.FullName -Filter '*.tgz').FullName
 dsh plugin --profile web add $archive --ignore-scripts
 ```
 
-重启后核对插件版本和启用状态，打开「工具暴露」重新扫描。检查原有角色规则是否保留。聊天模式应只列出 `web_fetch` 和 `web_search`。如果启用了自动电脑操作，标准模式和 PTC 模式应分别列出 `cua_run_code` 和 `cua`。在 `0.4.0-rc.1` 中，DSH 默认通过内置 `computer-use` 技能按需提供操作说明。角色或预设排除电脑操作工具时，其说明和内置技能也会隐藏。项目自定义的同名技能仍按宿主规则加载。
+重启后核对插件来源和启用状态，打开「工具暴露」重新扫描。确认原有角色规则和新会话的默认角色。默认聊天模式应只列出 `web_fetch` 和 `web_search`。启用了[电脑操作](#电脑操作)时，分别检查 `ptc` 和 `standard` 的工具。保存修改后，新建会话验证。
 
 回退到插件 `1.5.3` 时，请同时使用兼容的 0.3 宿主和升级前备份的配置档案。留在 0.4 时，停用本插件会解除其限制，重启后请先确认工具可见性，再继续会话。
