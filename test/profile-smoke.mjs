@@ -177,7 +177,7 @@ export function apply(ctx) {
       const removed = await pluginManager.removeBundle('dsh-tool-exposure');
       if (removed.application !== 'applied') throw new Error(JSON.stringify(removed));
       const { agent } = await ctx.agents.create({ sessionId: 'during-upgrade', agentOptions: {} });
-      await ctx.agentPresets.mount(agent.ctx, 'standard');
+      await ctx.agentPresets.select(agent, 'standard');
       const result = await pluginManager.installBundle(archive, { enabled: true });
       if (result.application !== 'applied') throw new Error(JSON.stringify(result));
       if (!ctx.get('tools')?.toolCatalog) throw new Error('tracking service missing');
@@ -230,7 +230,7 @@ export function apply(ctx) {
     writeFileSync(join(fixture, 'index.js'), `${desktopAuth ? `import * as desktop from ${JSON.stringify(desktopAuth)};` : ''}
 export const inject = ['tools'];
 export function apply(ctx) {
-  ${desktopAuth ? 'ctx.plugin(desktop, { readSecret: () => process.env.FIXTURE_DESKTOP_SECRET });' : ''}
+  ${desktopAuth ? '(ctx.use ?? ctx.plugin).call(ctx, desktop, { readSecret: () => process.env.FIXTURE_DESKTOP_SECRET });' : ''}
   ctx.tools.register({
     name: 'profile_probe_custom', description: 'Isolated registration fixture',
     parameters: { type: 'object', properties: {} },

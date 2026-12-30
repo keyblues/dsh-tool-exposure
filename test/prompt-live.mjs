@@ -60,6 +60,7 @@ try {
 const cliManifest = JSON.parse(readFileSync(cliManifestPath, 'utf8'));
 assert.equal(cliManifest.name, '@deepseek-ai/dsh');
 const testSearch = cliManifest.version.startsWith('0.4.');
+const defaultPtc = cliManifest.version.startsWith('0.4.1');
 const sessionSearch = '@deepseek-ai/dsh-experimental-session-search';
 const historyTool = /\bsession_(?:event_)?(?:search|trace|read)\b/;
 const cliBin = join(dirname(cliManifestPath), cliManifest.bin.dsh);
@@ -194,9 +195,9 @@ writeFileSync(closeAllOverlay, JSON.stringify([
   { id: 'tool-exposure', config: { unlisted: 'closed' } },
 ]));
 
-// Mount through the host's own registry. Wait for Settings-managed clients
+// Select through the host's own registry. Wait for Settings-managed clients
 // just as the web host does before sending the first model request.
-function roleOverlay(mode, root) {
+function roleOverlay(mode, root, cua) {
   const hook = join(profile, 'node_modules', 'fixture-mount-role');
   mkdirSync(hook, { recursive: true });
   writeFileSync(join(hook, 'package.json'), JSON.stringify({ name: 'fixture-mount-role', type: 'module', main: 'index.js' }));
@@ -204,7 +205,7 @@ function roleOverlay(mode, root) {
 export const inject = ['agentPresets', 'mcpManager'];
 export function apply(ctx) {
   ctx.on('agent/created', async ({ agent }) => {
-    await ctx.agentPresets.mount(agent.ctx, 'custom-review');
+    await ctx.agentPresets.select(agent, 'custom-review');
     await ctx.mcpManager.whenSettled(AbortSignal.timeout(20000));
   });
 }
@@ -216,12 +217,16 @@ export function apply(ctx) {
   const tools = {};
   if (testSearch && !root && mode === 'open') groups['@plugin/' + sessionSearch] = 'off';
   if (testSearch && mode === 'allow') tools.session_event_read = 'on';
+  if (cua) groups['@plugin/@deepseek-ai/dsh-cua-bundle'] = cua.enabled ? 'on' : 'off';
+  // Keep the direct-tool assertions independent of the new headless default.
+  const registry = root ?? (defaultPtc ? { id: 'native', name: '@deepseek-ai/dsh-tool-registry-native' } : null);
   writeFileSync(file, JSON.stringify([
     { insert: [
       { id: 'fixture-manager', name: '@deepseek-ai/dsh-mcp-manager', config: { servers: { connector: transportFor(docsFixture) } } },
       { id: 'fixture-role', name: '@deepseek-ai/dsh-agent-preset', config: {
         id: 'custom-review', name: '自定义评审', plugins: [
-          ...(root ? [root] : []),
+          ...(registry ? [registry] : []),
+          ...(cua ? [{ id: 'tool-cua', name: '@deepseek-ai/dsh-tool-cua', config: { exposedTool: cua.name } }] : []),
           { id: 'role-only-client', name: '@deepseek-ai/dsh-mcp-client',
             config: { ...transportFor(archiveFixture), serverName: 'role-only', failOnStartupError: true } },
         ],
@@ -351,25 +356,27 @@ function messagesTextOf(request) {
     .join('\n\n');
 }
 
-function assertUpstreamPolicy(request) {
+function assertUpstreamPolicy(request, ptc = false) {
   const prompt = systemPromptOf(request);
   const tools = toolNamesOf(request);
+  if (ptc) assert.deepEqual([...tools], ['run_code']);
+  const offered = name => ptc ? prompt.includes('tools.' + name + ':') : tools.has(name);
   // The unbound role keeps the host default: the exact pollution this plugin removes.
   assert.ok(prompt.includes('## MCP resource servers'), 'server listing present by default');
   assert.ok(prompt.includes('["fixture-archive","fixture__docs"]'), 'both servers listed by default');
   assert.ok(prompt.includes('### MCP server: fixture__docs'), 'per-server instructions present by default');
   assert.ok(prompt.includes('Fixture Docs instructions'), 'instructions text present by default');
-  assert.ok(tools.has('mcp__fixture__docs__lookup'), 'fixture tools present by default');
-  assert.ok(tools.has('list_mcp_resources'), 'shared resource tools present by default');
+  assert.ok(offered('mcp__fixture__docs__lookup'), 'fixture tools present by default');
+  assert.ok(offered('list_mcp_resources'), 'shared resource tools present by default');
   if (testSearch) {
-    assert.ok(tools.has('session_search') && tools.has('session_event_read'));
+    assert.ok(offered('session_search') && offered('session_event_read'));
     assert.match(prompt, /Use session_search .*session_event_read/);
   }
   if (cuaEntries.length) {
-    assert.ok(tools.has('cua_run_code'), 'CUA program present by default');
+    assert.ok(offered('cua_run_code'), 'CUA program present by default');
     assert.ok(prompt.includes('cua_run_code'), 'CUA guidance present by default');
-    if (cliManifest.version === '0.4.0-rc.1') {
-      assert.ok(prompt.includes('skill({ name: "computer-use" })'), 'RC.1 offers CUA instructions on demand');
+    if (cliManifest.version.startsWith('0.4.0-rc.') || defaultPtc) {
+      assert.ok(prompt.includes('skill({ name: "computer-use" })'), 'the host offers CUA instructions on demand');
       assert.ok(messagesTextOf(request).includes('computer-use'), 'the referenced CUA skill is in the catalog');
     }
   }
@@ -378,6 +385,10 @@ function assertUpstreamPolicy(request) {
 function assertClosedPolicy(request, expectNoCuaSkill = false) {
   const prompt = systemPromptOf(request);
   const tools = toolNamesOf(request);
+  if (defaultPtc) {
+    assert.deepEqual([...tools], ['run_code']);
+    assert.doesNotMatch(prompt, /tools\.(?:mcp__|list_mcp_resources\b|read_mcp_resource\b|list_mcp_resource_templates\b)/);
+  }
   assert.ok(!prompt.includes('## MCP resource servers'), 'the whole server listing is gone');
   assert.ok(!prompt.includes('### MCP server:'), 'no per-server instructions remain');
   assert.ok(!prompt.includes('fixture'), 'no fixture server is mentioned at all');
@@ -398,7 +409,7 @@ function assertClosedPolicy(request, expectNoCuaSkill = false) {
 try {
   const upstream = await runHeadless('open fallback', []);
   try {
-    assertUpstreamPolicy(upstream.request);
+    assertUpstreamPolicy(upstream.request, defaultPtc);
   } catch (error) {
     try {
       writeFileSync(join(tmpdir(), 'dsh-prompt-live-upstream.json'), JSON.stringify(upstream.request, null, 2));
@@ -426,10 +437,23 @@ try {
   if (cuaEntries.length) console.log('PASS prompt live: desktop CUA declaration and guidance follow open, closed and restored policies');
   if (upstreamHadCuaSkill) console.log('PASS prompt live: hidden desktop CUA omits the built-in computer-use skill');
   console.log('PASS prompt live: reopening the same session preserves its tools and MCP prompt policy');
+  if (defaultPtc) {
+    const nativePatch = join(taskHome, 'native.yml');
+    writeFileSync(nativePatch, JSON.stringify([
+      { id: 'tool-registry-ptc', disabled: true }, { id: 'tool-registry-native', disabled: false },
+    ]));
+    const native = await runHeadless('native fallback', ['--patch', nativePatch]);
+    assertUpstreamPolicy(native.request);
+    console.log('PASS prompt live: headless defaults to PTC and supports an explicit native root');
+  }
   if (!cliManifest.version.startsWith('0.2.')) {
     for (const mode of ['allow', 'open']) {
       const { request } = await runHeadless('custom role ' + mode, ['--patch', roleOverlay(mode)]);
       const prompt = systemPromptOf(request);
+      if (defaultPtc) {
+        assert.ok(!toolNamesOf(request).has('cua_run_code'));
+        assert.doesNotMatch(prompt + messagesTextOf(request), /cua_run_code|computer-use/);
+      }
       const expected = mode === 'allow' ? ['connector', 'role-only'] : ['fixture-archive', 'fixture__docs'];
       const names = [...toolNamesOf(request)].filter(name => name.startsWith('mcp__')).sort();
       assert.deepEqual(names, expected.flatMap(server => ['lookup', 'status'].map(tool => 'mcp__' + server + '__' + tool)).sort());
@@ -472,6 +496,24 @@ try {
     assert.match(sdk, /tools\.session_event_read/);
     assert.doesNotMatch(sdk, /session_(?:event_)?(?:search|trace)\b/);
     console.log('PASS prompt live: explicit native and PTC roots respect both preset and role restrictions');
+  }
+  if (defaultPtc && cuaEntries.length) {
+    for (const ptc of [false, true]) {
+      const name = ptc ? 'cua' : 'cua_run_code';
+      const root = { id: 'root', name: '@deepseek-ai/dsh-tool-registry-' + (ptc ? 'ptc' : 'native') };
+      for (const enabled of [true, false]) {
+        const overlay = roleOverlay('open', root, { name, enabled });
+        const { request } = await runHeadless('preset ' + name + ' enabled=' + enabled, ['--patch', overlay]);
+        const prompt = systemPromptOf(request);
+        const tools = toolNamesOf(request);
+        if (ptc) assert.deepEqual([...tools], ['run_code']);
+        assert.equal(ptc ? prompt.includes('tools.cua:') : tools.has(name), enabled);
+        assert.equal(prompt.includes('skill({ name: "computer-use" })'), enabled);
+        assert.equal(messagesTextOf(request).includes('computer-use'), enabled);
+        if (!enabled) assert.doesNotMatch(prompt, /\bcua\b|cua_run_code|computer-use/);
+      }
+    }
+    console.log('PASS prompt live: preset CUA tools, instructions and runtime skills follow the saved group');
   }
 } finally {
   await new Promise((closed) => mock.close(closed));

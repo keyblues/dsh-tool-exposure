@@ -52,9 +52,14 @@ const { default: Registry } = await import('../registry.js');
 const Host = await import('./host-api.mjs');
 const { apply: applyExposure } = await import('../index.js');
 
+// Cordis renamed plugin() to use() in DSH 0.4.1.
+function usePlugin(ctx, plugin, config) {
+  return (ctx.use ?? ctx.plugin).call(ctx, plugin, config);
+}
+
 const root = new Context();
 root.provide('systemPrompt', { tools() { return () => {}; } });
-const registryFiber = root.plugin(Registry);
+const registryFiber = usePlugin(root, Registry);
 for (let attempt = 0; attempt < 30 && !root.get('tools'); attempt += 1) await new Promise(setImmediate);
 const tools = root.get('tools');
 if (pipeline) tools.setRoot(new pipeline.NativeToolRegistry());
@@ -63,8 +68,8 @@ assert.equal(typeof tools.getRegistration, typeof ToolsService.prototype.getRegi
   'only expose the public registration lookup on hosts that provide it');
 console.log('PASS registry: starts as the official ToolsService with source tracking');
 let ownerContext;
-const ownerFiber = root.plugin({ inject: ['tools'], apply(ctx) { ownerContext = ctx; } });
-await ownerFiber.inertia;
+const ownerFiber = usePlugin(root, { inject: ['tools'], apply(ctx) { ownerContext = ctx; } });
+await ownerFiber.await();
 assert.ok(ownerContext, 'test scope owner activated with tools injection');
 
 function definition(name) {
@@ -218,10 +223,10 @@ try {
     }
   }
 
-  let lifecycle = root.plugin(lifecyclePlugin, savedRules);
+  let lifecycle = usePlugin(root, lifecyclePlugin, savedRules);
   const executable = (name, agent) => pipeline ? tools.get(name, agent) : tools.executable(name, agent);
   try {
-    await lifecycle.inertia;
+    await lifecycle.await();
     if (pipeline) {
       const { PtcToolRegistry } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-tool-registry-ptc')).href);
       const computerUse = { providerName: 'dsh-cua' };
@@ -586,8 +591,8 @@ try {
     await new Promise(setImmediate);
     assert.ok(tools.get('same_prefix_calendar', started), 'policy unload lifts a live session restriction');
     assert.equal(Host.readAgentState(started, Host.APPLIED), undefined);
-    lifecycle = root.plugin(lifecyclePlugin, { roles: { reviewer: { mode: 'open' } } });
-    await lifecycle.inertia;
+    lifecycle = usePlugin(root, lifecyclePlugin, { roles: { reviewer: { mode: 'open' } } });
+    await lifecycle.await();
     assert.equal(tools.get('same_prefix_calendar', started), undefined, 'reload restores the saved snapshot');
     register(root, 'dsh-example-notes', 'notes_list');
     register(root, '@vendor/calendar', 'calendar_status');
@@ -683,12 +688,12 @@ try {
       admissions = definition;
       return { stateOf: session => session.state };
     } });
-    const promptFiber = promptRoot.plugin(SystemPrompt, {});
+    const promptFiber = usePlugin(promptRoot, SystemPrompt, {});
     for (let attempt = 0; attempt < 30 && !promptRoot.get('systemPrompt'); attempt += 1) await new Promise(setImmediate);
     const promptService = promptRoot.get('systemPrompt');
     assert.ok(promptService, 'real SystemPrompt mounted');
-    const promptRegistry = promptRoot.plugin(Registry);
-    await promptRegistry.inertia;
+    const promptRegistry = usePlugin(promptRoot, Registry);
+    await promptRegistry.await();
     const promptTools = promptRoot.get('tools');
     if (pipeline) promptTools.setRoot(new pipeline.NativeToolRegistry());
     else promptTools.setExecutor({
@@ -697,8 +702,8 @@ try {
     const idaTool = 'mcp__ida__lookup';
     const sharedResourceTools = ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'];
     register(promptRoot, '@deepseek-ai/dsh-mcp-client', idaTool, { serverName: 'ida' });
-    const resourceFiber = promptRoot.plugin(McpResources);
-    await resourceFiber.inertia;
+    const resourceFiber = usePlugin(promptRoot, McpResources);
+    await resourceFiber.await();
     const registerResource = (context, server, label) => context.get('mcpResources').register(server, {
       request: () => ({ resources: [{ uri: `fixture://${server}`, name: label }] }),
     });
@@ -716,8 +721,8 @@ try {
       serverSection('yakit', 'Fixture with resources only.'),
     ];
     let promptOwner;
-    const promptOwnerFiber = promptRoot.plugin({ inject: ['tools'], apply(ctx) { promptOwner = ctx; } });
-    await promptOwnerFiber.inertia;
+    const promptOwnerFiber = usePlugin(promptRoot, { inject: ['tools'], apply(ctx) { promptOwner = ctx; } });
+    await promptOwnerFiber.await();
     const mcpScopeKey = {};
     const mcpScope = createScope(promptOwner, mcpScopeKey);
     const mcpAgent = Object.assign(mcpScopeKey, { ctx: mcpScope.ctx });
@@ -900,7 +905,7 @@ try {
         }
         const client = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-mcp-client')).href);
         const manager = promptRoot.extend({ [entryKey]: { options: { name: '@deepseek-ai/dsh-mcp-manager' } } });
-        const fiber = manager.plugin(client, {
+        const fiber = usePlugin(manager, client, {
           serverName: 'library', toolLoading: 'on-demand', failOnStartupError: true,
           transport: 'stdio', command: process.execPath,
           args: ['-e', mcpFixtureSource('library', 'Library instructions.')],
@@ -1128,8 +1133,8 @@ try {
 
       const promptPlugin = { inject: ['tools'], apply: applyExposure };
       const rule = { roles: { reviewer: { mode: 'open', groups: { '@mcp/late-library': 'off' } } } };
-      promptPolicyFiber = promptRoot.plugin(promptPlugin, rule);
-      await promptPolicyFiber.inertia;
+      promptPolicyFiber = usePlugin(promptRoot, promptPlugin, rule);
+      await promptPolicyFiber.await();
       // Recreate the agent's policy in the managed plugin after the earlier reset.
       const policyContext = promptPolicyFiber.ctx;
       Host.applyAgentPolicy(policyContext, mcpAgent, Host.normalizeConfig(rule), { force: true });
@@ -1141,8 +1146,8 @@ try {
       assert.equal(promptTools.catalogRevision, revision, 'an instructions-only server does not register tools');
       await promptPolicyFiber.dispose();
       assert.ok(renderPrompt(await assembleStep()).includes('late-library'), 'policy unload restores host behavior');
-      promptPolicyFiber = promptRoot.plugin(promptPlugin, {});
-      await promptPolicyFiber.inertia;
+      promptPolicyFiber = usePlugin(promptRoot, promptPlugin, {});
+      await promptPolicyFiber.await();
       assert.ok(!renderPrompt(await assembleStep()).includes('late-library'), 'reload restores prompt-only policies');
       console.log('PASS registry: prompt-only policy handles late servers and survives plugin reload');
 
@@ -1187,11 +1192,11 @@ try {
         await promptPolicyFiber.dispose();
         promptPolicyFiber = undefined;
         const { default: SkillRegistry } = skillModule;
-        const skillFiber = promptRoot.plugin(SkillRegistry, {});
+        const skillFiber = usePlugin(promptRoot, SkillRegistry, {});
         for (let attempt = 0; attempt < 30 && !promptRoot.get('skills'); attempt += 1) await new Promise(setImmediate);
         let skillOwner;
-        const skillOwnerFiber = promptRoot.plugin({ inject: ['skills'], apply(ctx) { skillOwner = ctx; } });
-        await skillOwnerFiber.inertia;
+        const skillOwnerFiber = usePlugin(promptRoot, { inject: ['skills'], apply(ctx) { skillOwner = ctx; } });
+        await skillOwnerFiber.await();
         const skills = promptRoot.get('skills');
         assert.ok(skills, 'real SkillRegistry mounted');
         const removeCuaSkill = skills.register({
@@ -1235,8 +1240,8 @@ try {
         const prevSkillPresetImpl = activePresetImpl;
         activeAgentsList = () => [mcpAgent, openAgent, projectAgent];
         activePresetImpl = { composedPreset: (ctx) => skillPresetMap.get(scopeOf(ctx)) };
-        const skillPolicyFiber = promptRoot.plugin(promptPlugin, cuaRule);
-        await skillPolicyFiber.inertia;
+        const skillPolicyFiber = usePlugin(promptRoot, promptPlugin, cuaRule);
+        await skillPolicyFiber.await();
         try {
           Host.applyAgentPolicy(skillPolicyFiber.ctx, mcpAgent, Host.normalizeConfig(cuaRule), { force: true });
           Host.applyAgentPolicy(skillPolicyFiber.ctx, openAgent, Host.normalizeConfig(cuaRule), { force: true });
