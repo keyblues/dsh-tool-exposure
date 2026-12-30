@@ -230,7 +230,7 @@ export function apply(ctx) {
     writeFileSync(join(fixture, 'index.js'), `${desktopAuth ? `import * as desktop from ${JSON.stringify(desktopAuth)};` : ''}
 export const inject = ['tools'];
 export function apply(ctx) {
-  ${desktopAuth ? '(ctx.use ?? ctx.plugin).call(ctx, desktop, { readSecret: () => process.env.FIXTURE_DESKTOP_SECRET });' : ''}
+  ${desktopAuth ? `ctx['use' in ctx ? 'use' : 'plugin'](desktop, { readSecret: () => process.env.FIXTURE_DESKTOP_SECRET });` : ''}
   ctx.tools.register({
     name: 'profile_probe_custom', description: 'Isolated registration fixture',
     parameters: { type: 'object', properties: {} },

@@ -52,9 +52,10 @@ const { default: Registry } = await import('../registry.js');
 const Host = await import('./host-api.mjs');
 const { apply: applyExposure } = await import('../index.js');
 
-// Cordis renamed plugin() to use() in DSH 0.4.1.
+// Cordis renamed plugin() to use() in DSH 0.4.1. Older strict contexts
+// throw on a property read for an undeclared service.
 function usePlugin(ctx, plugin, config) {
-  return (ctx.use ?? ctx.plugin).call(ctx, plugin, config);
+  return 'use' in ctx ? ctx.use(plugin, config) : ctx.plugin(plugin, config);
 }
 
 const root = new Context();
