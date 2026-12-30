@@ -1,6 +1,6 @@
 import { ToolsService } from '@deepseek-ai/dsh-tools';
 import { createScope, scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope';
-import { providerFromContext, extensionRows, bundleProvider } from './providers.js';
+import { CUA_BUNDLE, providerFromContext, extensionRows, bundleProvider } from './providers.js';
 import { agentCuaTool, withCua } from './host/cua.js';
 import { MCP_SERVER_NAME } from './policy.js';
 import { optionalService } from './host/services.js';
@@ -286,10 +286,12 @@ class ToolExposureRegistry extends StepTools {
     const records = new Map();
     for (const layer of [undefined, ...scopeChainOf(scope).slice(1).reverse()]) {
       for (const { source, provider } of this.exposureIncludes.get(layer) || []) {
-        // A temporary preset mount has no model or credentials. Use the
-        // provider's complete catalog for previews, and the captured subset
-        // for real agents whose provider has evaluated availability.
-        for (const definition of captured?.get(source) ?? source.getAll()) records.set(definition.name, { definition, provider });
+        // Previews normally need the full catalog. DSH 0.4.1's global CUA
+        // fallback only applies to unbound agents, never to a preset that
+        // omitted the tool. Live reads always use the captured subset.
+        const fallback = layer === undefined && provider?.plugin === CUA_BUNDLE;
+        const entries = captured?.get(source) ?? (fallback ? source.getAll(scope) : source.getAll());
+        for (const definition of entries) records.set(definition.name, { definition, provider });
       }
       for (const [name, record] of this.exposureRecords.get(layer) || []) records.set(name, record);
     }

@@ -13,6 +13,7 @@ const fallbackBundles = new Map([
   ['@deepseek-ai/dsh-tool-ralph', '@deepseek-ai/dsh-experimental-ralph-bundle'],
   ['@deepseek-ai/dsh-cua-windows', CUA_BUNDLE],
   ['@deepseek-ai/dsh-cua-macos', CUA_BUNDLE],
+  ['@deepseek-ai/dsh-tool-cua', CUA_BUNDLE],
 ]);
 
 // The same module (e.g. tool-subagent) can appear in several bundles.

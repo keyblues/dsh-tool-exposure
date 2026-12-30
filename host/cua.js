@@ -10,10 +10,14 @@ function cuaTool(name) {
   };
 }
 
-// A temporary preset mount never emits agent/created. Only project the
-// official provider while it owns the computerUse slot, even before first use.
+function usesAgentCua(ctx) {
+  return optionalService(ctx, 'computerUse')?.providerName === 'dsh-cua' && !optionalService(ctx, 'cuaTools');
+}
+
+// With cuaTools, the preset itself registers its inherited tool. Only older
+// providers need a prediction because a preview never emits agent/created.
 export function cuaPreview(ctx, global) {
-  if (optionalService(ctx, 'computerUse')?.providerName !== 'dsh-cua') return null;
+  if (!usesAgentCua(ctx)) return null;
   let preset = 'ptc';
   try {
     for (const { options } of optionalService(ctx, 'configEditor')?.entries?.() ?? []) {
@@ -32,7 +36,7 @@ export function cuaPreview(ctx, global) {
 // Live agents use the actual contribution, never a prediction based on role.
 // CUA registers on agent.ctx, which need not carry the provider's Loader entry.
 export function agentCuaTool(ctx, tools, scope) {
-  if (optionalService(ctx, 'computerUse')?.providerName !== 'dsh-cua') return null;
+  if (!usesAgentCua(ctx)) return null;
   if (tools.exposureRecords.get(scope)?.has('cua')) return cuaTool('cua');
   for (const { source } of tools.exposureIncludes.get(scope) ?? []) {
     if (source.get('cua_run_code', scope)) return cuaTool('cua_run_code');

@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { buildToolIndex, resolveRolePolicy, roleEntryOf } from '../policy.js';
+import { CUA_BUNDLE } from '../providers.js';
 import { readSessionPolicy, sessionPolicyPath, writeSessionPolicy } from '../session-policy.js';
 import { TAG, optionalService, liveAgents } from './services.js';
 import { promptListener, bindCuaSkillFilter, hasPromptRestrictions, offersPtcProgram } from './prompts.js';
@@ -208,7 +209,6 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   // Only inherited names are valid in a DSH allow list. A deny list can
   // include the local name and protects any inherited fallback of that name.
   const local = catalog.filter(tool => tool.agentLocal);
-  const localCua = local.find(tool => !tool.provider?.mcpServer)?.name;
   const localNames = new Set(local.map(tool => tool.name));
   const hiddenLocal = new Set([...localNames].filter(name => policy.hidden.has(name)));
   const mask = allow ? [...policy.visible].filter(name => !localNames.has(name)) : [...policy.hidden];
@@ -240,8 +240,10 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
     }
   }
   setAgentState(agent, APPLIED, { signature, roleId, dispose, registry, revision, stamp, scopeChain, config: snapshot.config, hiddenLocal });
-  // With agentPreset: false CUA registers the raw tool globally.
-  policy.cuaTool = localCua ?? 'cua';
+  // The CUA program can be inherited from a preset or offered only to an
+  // unbound agent. Only the old agent-local registration bypasses restrict().
+  policy.cuaTool = snapshot.config.discovery && catalog.some(tool =>
+    tool.name === 'cua_run_code' && tool.provider?.plugin === CUA_BUNDLE) ? 'cua_run_code' : 'cua';
   policy.hideCuaPrompt = policy.hidden.has(policy.cuaTool);
   setAgentState(agent, POLICY_VIEW, policy);
   if (force) {

@@ -476,6 +476,64 @@ try {
         presetIds.delete(chatScope.key);
         await unsetChatRoot();
       }
+
+      // Mirror the 0.4.1 provider without requiring a Windows or macOS
+      // desktop. Only unbound agents get the global AgentToolRegistry entry.
+      if (pipeline.AgentToolRegistry) {
+        const group = '@plugin/@deepseek-ai/dsh-cua-bundle';
+        const module = '@deepseek-ai/dsh-tool-cua';
+        const defaults = new pipeline.AgentToolRegistry();
+        const fallback = definition('cua_run_code');
+        const removeDefault = defaults.register(fallback);
+        const platform = root.extend({ [entryKey]: { options: { name: '@deepseek-ai/dsh-cua-windows' } } });
+        const detach = platform.tools.include(defaults);
+        const removeService = root.provide('cuaTools', {});
+        computerUse.providerName = 'dsh-cua';
+        const rules = Host.normalizeConfig({ roles: {
+          reviewer: { mode: 'allow', groups: { [group]: 'on' } },
+          other: { groups: { [group]: 'off' } },
+        } });
+        const { agent: viewer } = openAgent();
+        const names = rows => rows.filter(tool => tool.source === group).map(tool => tool.name);
+        const raw = register(presetA.ctx, module, 'cua');
+        const owner = presetB.ctx.extend({ [entryKey]: { options: { name: module } } });
+        const program = new PtcToolRegistry(owner, { name: 'cua_run_code', runtime: { language: 'typescript' } });
+        const removeProgram = owner.tools.include(program);
+        try {
+          defaults.set(viewer, [fallback.name]);
+          Host.applyAgentPolicy(root, viewer, rules, { force: true });
+          assert.equal(tools.get(fallback.name, viewer), fallback);
+          const inventory = await Host.buildInventory(root, rules);
+          assert.deepEqual(names(inventory.globalTools), ['cua_run_code']);
+          assert.deepEqual(names(inventory.roleTools.reviewer), ['cua']);
+          assert.deepEqual(names(inventory.roleTools.other), ['cua_run_code']);
+          assert.deepEqual((await Host.buildEffective(root, rules, 'other')).hidden, ['cua_run_code']);
+          defaults.set(viewer, []);
+          const link = bindScopeParent(viewer, presetA.key);
+          assert.deepEqual(await schemaNames(viewer), ['cua']);
+          assert.equal(Host.shouldHideCuaForScope(root, viewer), false);
+          link.rebind(presetB.key);
+          assert.equal(tools.registrations.get('cua_run_code', viewer), undefined);
+          assert.equal(Host.readAgentState(viewer, Host.POLICY_VIEW).hideCuaPrompt, true);
+          assert.equal(Host.shouldHideCuaForScope(root, viewer), true);
+          await removeProgram();
+          const without = await Host.buildInventory(root, rules);
+          assert.deepEqual(names(without.roleTools.other), []);
+          assert.deepEqual((await Host.buildEffective(root, rules, 'other')).hidden, []);
+          Host.applyAgentPolicy(root, viewer, Host.normalizeConfig({}), { force: true });
+          assert.equal(tools.get('cua_run_code', viewer), undefined);
+          assert.equal(Host.shouldHideCuaForScope(root, viewer), true);
+          console.log('PASS registry: preset CUA uses inherited registrations, never the unbound fallback');
+        } finally {
+          liveAgents.splice(liveAgents.indexOf(viewer), 1);
+          computerUse.providerName = undefined;
+          await removeProgram();
+          await raw.dispose();
+          await detach();
+          await removeDefault();
+          await removeService();
+        }
+      }
     }
     const { agent: switching, binding } = openAgent(presetA.key);
     assert.ok(executable('notes_status', switching));

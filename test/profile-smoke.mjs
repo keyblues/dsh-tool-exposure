@@ -395,6 +395,17 @@ export function apply(ctx) {
         assert.match(cuaMeta?.icon ?? '', /^data:image\/svg\+xml;base64,/);
       }
       assert.ok(!inventory.roleTools.ptc.some(tool => tool.name === 'cua_run_code'));
+      if (cli.version.startsWith('0.4.1')) {
+        assert.equal(program.provider.module, '@deepseek-ai/dsh-tool-cua');
+        assert.equal(raw.provider.module, program.provider.module);
+        assert.ok(!standard.some(tool => tool.name === 'cua'));
+        for (const role of ['chat', 'minimal', 'review-assistant']) {
+          const isCua = name => name === 'cua' || name === 'cua_run_code';
+          assert.ok(!inventory.roleTools[role].some(tool => isCua(tool.name)), role);
+          const result = await (await fetch(origin + routePath + '/effective?role=' + role, { headers })).json();
+          assert.ok(![...result.visible, ...result.hidden].some(isCua), role);
+        }
+      }
       console.log('PASS profile: desktop CUA appears in the correct role catalogs before the first session');
     }
     if (terminalLoaded) {
