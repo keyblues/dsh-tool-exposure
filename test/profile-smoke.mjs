@@ -10,7 +10,7 @@ import { randomBytes } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { mcpFixtureSource, copyPluginToProfile, desktopCuaEntries, platformCuaPackage, removeTestHome, webAppShipsCua } from './isolated-profile.mjs';
+import { mcpFixtureSource, copyPluginToProfile, desktopCuaEntries, listenForHttp, platformCuaPackage, removeTestHome, webAppShipsCua } from './isolated-profile.mjs';
 
 const run = promisify(execFile);
 const packageName = 'dsh-tool-exposure';
@@ -101,8 +101,7 @@ export async function runProfileSmoke(installed, options = {}) {
 
   async function startHost({ hotUpgrade } = {}) {
     const probe = createServer();
-    await new Promise((ready, reject) => { probe.once('error', reject); probe.listen(0, '127.0.0.1', ready); });
-    const port = probe.address().port;
+    const port = await listenForHttp(probe);
     await new Promise((close) => probe.close(close));
     const origin = `http://127.0.0.1:${port}`;
     logs = '';

@@ -1,6 +1,26 @@
+import { once } from 'node:events';
 import { cpSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+
+// A customized Windows dynamic range can include ports such as 6666.
+// Fetch rejects them before reaching either the DSH host or mock model.
+// https://fetch.spec.whatwg.org/#port-blocking (unprivileged ports)
+const blockedPorts = new Set([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+  6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+
+export async function listenForHttp(server) {
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const { port } = server.address();
+    if (port >= 1024 && !blockedPorts.has(port)) return port;
+    await new Promise(resolve => server.close(resolve));
+  }
+  throw new Error('No loopback port suitable for HTTP tests');
+}
 
 // Desktop integration only. Load the real provider without invoking any
 // desktop operations. CLI-only installations may omit the platform bundle.

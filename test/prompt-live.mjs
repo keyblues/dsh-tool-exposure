@@ -27,7 +27,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire, registerHooks } from 'node:module';
 import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mcpFixtureSource, copyPluginToProfile, desktopCuaEntries, removeTestHome } from './isolated-profile.mjs';
+import { mcpFixtureSource, copyPluginToProfile, desktopCuaEntries, listenForHttp, removeTestHome } from './isolated-profile.mjs';
 
 const ownFile = fileURLToPath(import.meta.url);
 const project = dirname(dirname(ownFile));
@@ -121,8 +121,7 @@ const mock = createServer((req, res) => {
     }));
   });
 });
-await new Promise((ready) => mock.listen(0, '127.0.0.1', ready));
-const mockPort = mock.address().port;
+const mockPort = await listenForHttp(mock);
 
 /* --------------------------- profile assembly --------------------------- */
 
