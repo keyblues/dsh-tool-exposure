@@ -19,16 +19,18 @@ if (process.argv[3]) {
 } else {
   await runProfileSmoke(installed, { packageSpec: candidate });
   if (version.startsWith('0.4.')) {
-    // No published 1.5.x can be activated on 0.4. Save a real 1.5.3 policy
-    // on 0.3 first. With only one local runtime, exercise hot reinstall.
+    // Save policies on the previous host with its published plugin before
+    // switching to the candidate. With one runtime, exercise hot reinstall.
     const from = process.env.DSH_UPGRADE_FROM_DIR;
     if (from) {
       const previous = createRequire(join(resolve(from), 'package.json'));
+      const source = JSON.parse(readFileSync(previous.resolve('@deepseek-ai/dsh/package.json'), 'utf8')).version;
+      const baseline = source.startsWith('0.4.') ? '1.6.2' : '1.5.3';
       await runProfileSmoke(previous, {
-        packageSpec: 'dsh-tool-exposure@1.5.3', upgradeArchive: candidate, upgradeTo: installed,
+        packageSpec: `dsh-tool-exposure@${baseline}`, upgradeArchive: candidate, upgradeTo: installed,
       });
     } else {
-      console.log('Testing hot reinstall on 0.4. Set DSH_UPGRADE_FROM_DIR to also migrate from 0.3.');
+      console.log('Testing hot reinstall on 0.4. Set DSH_UPGRADE_FROM_DIR to migrate a previous profile.');
       await runProfileSmoke(installed, { packageSpec: candidate, upgradeArchive: candidate });
     }
   } else {

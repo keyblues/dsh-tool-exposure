@@ -36,7 +36,7 @@
   },
   "engines": {
     "node": ">=24.9",
-    "dsh": ">=0.2.2-alpha.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0"
+    "dsh": ">=0.2.2-alpha.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.4.1-0 || >=0.4.1-alpha.1 <0.5.0-0"
   },
   "exports": {
     ".": "./index.js",
@@ -73,8 +73,8 @@
     "test": "npm run check && node test/host-policy.mjs && node test/client-smoke.mjs && node test/registry-integration.mjs && node test/prompt-live.mjs"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": ">=0.2.2-alpha.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0",
-    "@deepseek-ai/dsh-scope": ">=0.2.2-alpha.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0"
+    "@deepseek-ai/dsh-tools": ">=0.2.2-alpha.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.4.1-0 || >=0.4.1-alpha.1 <0.5.0-0",
+    "@deepseek-ai/dsh-scope": ">=0.2.2-alpha.3 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.4.1-0 || >=0.4.1-alpha.1 <0.5.0-0"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-tools": "0.2.2-alpha.3",

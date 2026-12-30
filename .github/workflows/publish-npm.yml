@@ -41,7 +41,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dsh: ['0.2.2-rc.5', '0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5', '0.4.0-alpha.1', '0.4.0-rc.1']
+        dsh:
+          - '0.2.2-rc.5'
+          - '0.3.0-rc.1'
+          - '0.3.0-rc.2'
+          - '0.3.0-rc.3'
+          - '0.3.0-rc.4'
+          - '0.3.0-rc.5'
+          - '0.4.0-alpha.1'
+          - '0.4.0-rc.1'
+          - '0.4.0-rc.2'
+          - '0.4.1-alpha.1'
+        include:
+          - dsh: '0.4.0-rc.2'
+            previous: '0.4.0-rc.1'
+          - dsh: '0.4.1-alpha.1'
+            previous: '0.4.0-rc.2'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -70,10 +85,12 @@ jobs:
       - run: npm test
         env:
           DSH_TEST_INSTALL_DIR: ${{ runner.temp }}/dsh-runtime
-      - name: Install the previous host for the 0.3 to 0.4 migration
+      - name: Install the previous host for the saved profile migration
         if: startsWith(matrix.dsh, '0.4.')
+        env:
+          PREVIOUS_DSH: ${{ matrix.previous || '0.3.0-rc.5' }}
         run: |
-          npm install --prefix "$RUNNER_TEMP/dsh-previous" --no-save --no-package-lock --ignore-scripts @deepseek-ai/dsh@0.3.0-rc.5
+          npm install --prefix "$RUNNER_TEMP/dsh-previous" --no-save --no-package-lock --ignore-scripts "@deepseek-ai/dsh@$PREVIOUS_DSH"
           echo "DSH_UPGRADE_FROM_DIR=$RUNNER_TEMP/dsh-previous" >> "$GITHUB_ENV"
       - name: Verify fresh install and upgrade from the candidate archive
         env:

@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createServer } from 'node:net';
@@ -310,10 +311,16 @@ export function apply(ctx) {
     if (candidateActive && cli.version.startsWith('0.4.')) {
       const manifest = JSON.parse(readFileSync(join(profile, 'node_modules', packageName, 'package.json'), 'utf8'));
       assert.equal(evaluatePluginCompatibility(manifest), undefined, 'the candidate needs no 0.4 compatibility exemption');
-      for (const version of ['0.4.0-alpha.1', '0.4.0-rc.1']) {
+      // DSH opts into prereleases. npm checks peers with the default semver
+      // rules, which require a matching major.minor.patch prerelease anchor.
+      const { satisfies } = createRequire(installed.resolve('@deepseek-ai/dsh-app-boot'))('semver');
+      for (const version of ['0.4.0-alpha.1', '0.4.0-rc.1', '0.4.0-rc.2', '0.4.0', '0.4.1-alpha.1', '0.4.1']) {
         assert.equal(evaluatePluginCompatibility(manifest, {}, version), undefined, 'support DSH ' + version);
+        for (const peer of ['@deepseek-ai/dsh-tools', '@deepseek-ai/dsh-scope']) {
+          assert.ok(satisfies(version, manifest.peerDependencies[peer]), peer + ' accepts ' + version);
+        }
       }
-      for (const version of ['0.4.0-alpha.0', '0.5.0-alpha.1']) {
+      for (const version of ['0.4.0-alpha.0', '0.4.1-alpha.0', '0.5.0-alpha.1']) {
         assert.ok(evaluatePluginCompatibility(manifest, {}, version), 'exclude untested host range ' + version);
       }
     }
@@ -563,9 +570,15 @@ export function apply(ctx) {
     console.log('PASS profile: a rescan provides the revision needed to save again');
 
     const cuaGroup = '@plugin/@deepseek-ai/dsh-cua-bundle';
+    const migrateModes = options.upgradeTo && cli.version.startsWith('0.4.0-');
     if (options.upgradeTo) {
       drafts[0].sources = legacyGroups;
       drafts[0].roles['asset-expert'] = legacyRole;
+      if (migrateModes) {
+        assert.ok(inventory.roles.some(role => role.id === 'cordis'));
+        drafts[0].roles.ptc = { mode: 'allow', groups: { '@mcp/fixture-archive': 'on' } };
+        drafts[0].roles.cordis = { mode: 'allow', groups: { '@mcp/fixture__docs': 'on' } };
+      }
     }
     if (options.upgradeArchive && coreGroup === '@official/core') {
       drafts[0].roles.standard.groups[cuaGroup] = 'off';
@@ -585,18 +598,39 @@ export function apply(ctx) {
 
     if (options.upgradeArchive) {
       await stopHost();
+      let agentMode = false;
       if (options.upgradeTo) {
         const targetPath = options.upgradeTo.resolve('@deepseek-ai/dsh/package.json');
         const target = JSON.parse(readFileSync(targetPath, 'utf8'));
-        assert.match(cli.version, /^0\.3\./);
+        assert.match(cli.version, /^0\.[34]\./);
         assert.match(target.version, /^0\.4\./);
+        agentMode = target.version.startsWith('0.4.1');
         cliBin = join(dirname(targetPath), target.bin.dsh);
         console.log(`Migrating the saved profile from DSH ${cli.version} to ${target.version}`);
       }
+      const verifyMigration = async ({ origin, headers, inventory }) => {
+        assert.equal(inventory.configVersion, mcpSave.body.configVersion);
+        if (options.upgradeTo) verifyRetainedRules(inventory);
+        const role = id => inventory.roles.find(row => row.id === id);
+        assert.deepEqual(role('standard').groups, drafts[0].roles.standard.groups);
+        if (!migrateModes) return;
+        assert.equal(role('ptc').isDefault, agentMode);
+        assert.equal(role('ptc').mode, 'allow');
+        assert.deepEqual(role('ptc').groups, drafts[0].roles.ptc.groups);
+        assert.equal(Boolean(role('cordis')), !agentMode);
+        const saved = agentMode ? inventory.orphanRoles.cordis : role('cordis');
+        assert.equal(saved.mode, 'allow');
+        assert.deepEqual(saved.groups, drafts[0].roles.cordis.groups);
+        const response = await fetch(origin + routePath + '/effective?role=ptc', { headers });
+        assert.equal(response.status, 200);
+        const effective = await response.json();
+        assert.deepEqual(effective.visible, ['mcp__fixture-archive__lookup', 'mcp__fixture-archive__status']);
+        assert.deepEqual(effective.servers, expectedPromptVisibility);
+      };
       candidateActive = true;
       const live = await startHost({ hotUpgrade: options.upgradeArchive });
       await verifyInstalledArchive(profile, options.upgradeArchive);
-      assert.equal(live.inventory.configVersion, mcpSave.body.configVersion);
+      await verifyMigration(live);
       const active = await fetch(live.origin + routePath + '/effective?role=standard', { headers: live.headers });
       assert.deepEqual((await active.json()).hidden, filtered.hidden);
       console.log('PASS package upgrade: live removal, agent mount and reinstallation retain the saved policy');
@@ -604,9 +638,7 @@ export function apply(ctx) {
       const upgraded = await startHost();
       await verifyRouteAuthentication(upgraded);
       assert.deepEqual(upgraded.inventory.mcpServers, expectedMcpServers);
-      assert.equal(upgraded.inventory.configVersion, mcpSave.body.configVersion);
-      if (options.upgradeTo) verifyRetainedRules(upgraded.inventory);
-      assert.deepEqual(upgraded.inventory.roles.find(role => role.id === 'standard').groups, drafts[0].roles.standard.groups);
+      await verifyMigration(upgraded);
       const response = await fetch(`${upgraded.origin}${routePath}/effective?role=standard`, { headers: upgraded.headers });
       assert.equal(response.status, 200);
       const effective = await response.json();
