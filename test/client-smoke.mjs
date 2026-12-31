@@ -790,6 +790,16 @@ check('automatic: one official group, distinct actual plugins, and an honest unk
   if (!texts().some((text) => text.includes('可见 5/5'))) throw new Error('reviewer count wrong');
   if (!texts().some((text) => text.includes('可见 1/1'))) throw new Error('other role count wrong');
 });
+document.documentElement.lang = 'en';
+renderOnce();
+check('automatic: English counts retain plurals for zero and multiple tools', () => {
+  const labels = texts();
+  for (const value of ['5 tools', '2 tools', 'Visible tools', 'Hidden tools', 'Tool groups']) {
+    if (!labels.includes(value)) throw new Error('missing plural: ' + value);
+  }
+});
+document.documentElement.lang = 'zh-CN';
+renderOnce();
 for (let i = 0; i < 2; i += 1) {
   click(namedSwitch('DSH 基础工具 ·'));
   renderOnce();
@@ -930,7 +940,27 @@ for (const compact of [false, true]) {
     },
   }), { compact });
   await mountInventory(JSON.parse(JSON.stringify(inventory)));
+  document.documentElement.lang = 'en';
+  renderOnce();
+  check('manual scope: one English tool uses singular counts before and after filtering, compact=' + compact, () => {
+    const labels = () => nodesBy(node => hasClass(node, 'tx-statLabel')).map(node => node.children.join('')).join('/');
+    const search = () => nodesBy(node => node.type === 'input' && node.props.placeholder === 'Search tools, plugins or descriptions')[0];
+    if (labels() !== 'Visible tools/Hidden tool/Tool group' || texts().filter(text => text === '1 tool').length < 2) {
+      throw new Error('wrong single-tool counts: ' + labels());
+    }
+    search().props.onChange({ target: { value: 'cua_run_code' } });
+    renderOnce();
+    if (!texts().includes('1 matching tool')) throw new Error('wrong single match count');
+    search().props.onChange({ target: { value: '' } });
+    click(namedSwitch('桌面 ·'));
+    renderOnce();
+    if (labels() !== 'Visible tool/Hidden tools/Tool group') throw new Error('wrong visible count: ' + labels());
+    click(namedSwitch('桌面 ·'));
+  });
+  document.documentElement.lang = 'zh-CN';
+  renderOnce();
   check('manual scope: no phantom fallback after role and draft changes, compact=' + compact, () => {
+    if (!texts().includes('共 1 个工具') || !texts().includes('1 个工具')) throw new Error('wrong localized counts');
     if (namedSwitch('桌面 ·')?.props['aria-checked'] !== false) throw new Error('actual program missing');
     for (const i of [1, 2]) {
       click(nodesBy(node => hasClass(node, 'tx-roleCard'))[i]);

@@ -286,13 +286,18 @@ window.__ModuleLoader__.load({
         clearFilters: 'Clear filters',
         noMatches: 'No tools match these filters.',
         matchCount: '{count} matching tools',
+        matchCountOne: '{count} matching tool',
         toolCount: '{count} tools',
+        toolCountOne: '{count} tool',
         filterHint: 'Group switches affect the whole group.',
         expandAll: 'Expand all',
         collapseAll: 'Collapse all',
         statVisible: 'Visible tools',
+        statVisibleOne: 'Visible tool',
         statHidden: 'Hidden tools',
+        statHiddenOne: 'Hidden tool',
         statGroups: 'Tool groups',
+        statGroupsOne: 'Tool group',
         advanced: 'Advanced settings',
         draftKept: 'Your draft is kept when you return to the conversation.',
         loading: 'Loading…',
@@ -351,6 +356,7 @@ window.__ModuleLoader__.load({
         automaticGroup: 'Detected from registrations',
         noGlobalTools: 'This role has no manageable tools.',
         groupTools: '{count} tools',
+        groupToolsOne: '{count} tool',
         groupPartial: 'partly visible',
         expand: 'Expand',
         collapse: 'Collapse',
@@ -448,13 +454,18 @@ window.__ModuleLoader__.load({
         clearFilters: '清除筛选',
         noMatches: '没有符合筛选条件的工具。',
         matchCount: '匹配 {count} 个工具',
+        matchCountOne: '匹配 {count} 个工具',
         toolCount: '共 {count} 个工具',
+        toolCountOne: '共 {count} 个工具',
         filterHint: '整组开关作用于全组',
         expandAll: '全部展开',
         collapseAll: '全部收起',
         statVisible: '可见工具',
+        statVisibleOne: '可见工具',
         statHidden: '隐藏工具',
+        statHiddenOne: '隐藏工具',
         statGroups: '工具分组',
+        statGroupsOne: '工具分组',
         advanced: '高级设置',
         draftKept: '返回会话后草稿仍会保留。',
         loading: '加载中…',
@@ -513,6 +524,7 @@ window.__ModuleLoader__.load({
         automaticGroup: '根据注册来源自动识别',
         noGlobalTools: '此角色暂无可管理的工具。',
         groupTools: '{count} 个工具',
+        groupToolsOne: '{count} 个工具',
         groupPartial: '部分可见',
         expand: '展开',
         collapse: '收起',
@@ -661,6 +673,10 @@ window.__ModuleLoader__.load({
 
     function t(key) {
       return translateFn(key);
+    }
+
+    function countText(key, count) {
+      return fill(t(count === 1 ? key + 'One' : key), { count: String(count) });
     }
 
     function fill(template, values) {
@@ -2058,7 +2074,7 @@ window.__ModuleLoader__.load({
                   detail ? h('span', { className: 'tx-groupSource', title: detail }, detail) : null,
                   detail ? h('span', { className: 'tx-dot' }, '·') : null,
                   !group.serverOnly
-                    ? h('span', { className: 'tx-groupCount' }, fill(t('groupTools'), { count: String(group.switches.length) }))
+                    ? h('span', { className: 'tx-groupCount' }, countText('groupTools', group.switches.length))
                     : null,
                   group.serverOnly ? h('span', { className: 'tx-sectionMeta' }, t('mcpPromptOnly')) : null,
                 ),
@@ -2278,13 +2294,13 @@ window.__ModuleLoader__.load({
               h('div', { className: 'tx-stats' },
                 h('div', { className: 'tx-stat', 'data-tone': 'visible' },
                   h('span', { className: 'tx-statValue' }, String(activeView.visibleList.length)),
-                  h('span', { className: 'tx-statLabel' }, t('statVisible'))),
+                  h('span', { className: 'tx-statLabel' }, countText('statVisible', activeView.visibleList.length))),
                 h('div', { className: 'tx-stat', 'data-tone': 'hidden' },
                   h('span', { className: 'tx-statValue' }, String(activeView.hiddenList.length)),
-                  h('span', { className: 'tx-statLabel' }, t('statHidden'))),
+                  h('span', { className: 'tx-statLabel' }, countText('statHidden', activeView.hiddenList.length))),
                 h('div', { className: 'tx-stat' },
                   h('span', { className: 'tx-statValue' }, String(activeGroups.length)),
-                  h('span', { className: 'tx-statLabel' }, t('statGroups'))),
+                  h('span', { className: 'tx-statLabel' }, countText('statGroups', activeGroups.length))),
                 h('span', { className: 'tx-meter', 'aria-hidden': true },
                   h('span', { style: { width: 100 * activeView.visible.size / Math.max(1, view.index.managed.length) + '%' } })),
               ),
@@ -2341,7 +2357,7 @@ window.__ModuleLoader__.load({
                   h('div', { className: 'tx-subHead' }, t('groupsTitle')),
                   h('div', { className: 'tx-matchSummary' },
                     h('span', { className: 'tx-sectionMeta', role: 'status' },
-                      fill(t(filterActive ? 'matchCount' : 'toolCount'), { count: String(matchingCount) })),
+                      filterActive ? countText('matchCount', matchingCount) : countText('toolCount', matchingCount)),
                     filterActive && matchingCount > 0
                       ? h('details', {
                           className: 'tx-filterHelp',
@@ -2574,7 +2590,7 @@ window.__ModuleLoader__.load({
                     h(
                       'span',
                       { className: 'tx-manageFoot' },
-                      h('span', { className: 'tx-sectionMeta' }, fill(t('groupTools'), { count: String(info === undefined ? 0 : info.tools.length) })),
+                      h('span', { className: 'tx-sectionMeta' }, countText('groupTools', info?.tools.length ?? 0)),
                       h(
                         'button',
                         { type: 'button', className: 'tx-btn tx-btnSm', disabled: locked, onClick: () => setRenameForm({ id, value: id }) },
