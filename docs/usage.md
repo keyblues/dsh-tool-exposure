@@ -134,13 +134,13 @@ DSH 0.3 和 0.4 会为同一会话增量更新系统提示词。当本轮规则�
 
 ### 升级到 DSH 0.4
 
-先备份上面列出的文件，保存各窗口的草稿，等任务结束后退出对应的 DSH。Web 使用目标版本的 CLI，桌面端使用该版本自带的 CLI 并把 `web` 换成 `desktop`。DSH `0.4.0-alpha.1`、`0.4.0-rc.1` 和 `0.4.0-rc.2` 可以安装已发布的插件。
+先备份上面列出的文件，保存各窗口的草稿，等任务结束后退出对应的 DSH。以下命令适用于 DSH `0.4.0-alpha.1`、`0.4.0-rc.1`、`0.4.0-rc.2` 和 `0.4.1-alpha.1`。Web 使用目标版本的 CLI，桌面端使用该版本自带的 CLI 并把 `web` 换成 `desktop`。
 
 ```sh
-dsh plugin --profile web add dsh-tool-exposure@1.6.2
+dsh plugin --profile web add dsh-tool-exposure@1.7.0
 ```
 
-**DSH `0.4.1-alpha.1` 的适配尚未随 npm `1.6.2` 发布。** 测试当前源码时，先在仓库根目录生成归档。源码版本号仍为 `1.6.2`，请在独立目录中打包，避免和旧归档混用。
+使用 DSH `0.4.1-alpha.1` 时，请先核对[默认角色和旧会话的模式变化](#dsh-041-的会话模式)。如果需要从源码安装，可在仓库根目录用 PowerShell 生成独立归档。
 
 ```powershell
 $dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("dsh-plugin-" + [guid]::NewGuid()))

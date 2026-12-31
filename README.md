@@ -8,9 +8,9 @@
 
 ## 安装
 
-适用于使用官方 `dsh-base` 的 DSH。当前源码支持 [DSH `0.4.1-alpha.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.1-alpha.1) 和 [`0.4.0-rc.2`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.2)，保留 `0.4.0-rc.1`、`0.4.0-alpha.1`、`0.3.0-rc.1` 起的 0.3.x 和 `0.2.2-alpha.3` 起的 0.2.x 支持。插件最低要求 Node.js 24.9，上述 DSH 0.4 版本要求 `^24.22.3 || >=26.13.1`。
+适用于使用官方 `dsh-base` 的 DSH。工具暴露 `1.7.0` 支持 [DSH `0.4.1-alpha.1`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.1-alpha.1) 和 [`0.4.0-rc.2`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.2)，保留 `0.4.0-rc.1`、`0.4.0-alpha.1`、`0.3.0-rc.1` 起的 0.3.x 和 `0.2.2-alpha.3` 起的 0.2.x 支持。插件最低要求 Node.js 24.9，上述 DSH 0.4 版本要求 `^24.22.3 || >=26.13.1`。
 
-**使用 DSH `0.4.1-alpha.1` 时**，请先看[安装与升级步骤](docs/usage.md#升级到-dsh-04)。npm 已发布的 `1.6.2` 尚未包含新版会话模式和电脑操作适配，可从当前源码打包安装。新会话默认使用智能体模式（`ptc`），请重新扫描并核对该角色的规则。已有会话保留原配置快照。DSH 0.4 会跳过插件 1.5.x。
+**升级到 DSH `0.4.1-alpha.1` 时**，请将插件更新到 `1.7.0`。新会话默认使用智能体模式（`ptc`），请重启宿主，重新扫描并核对该角色的规则。已有会话保留原配置快照。DSH 0.4 会跳过插件 1.5.x。[安装与升级步骤](docs/usage.md#升级到-dsh-04)
 
 更新前请先等当前任务结束。若更新提示失败，安装输出却已显示 `Done`，请先检查插件列表中的版本与启用状态。宿主可能已回装旧版，但尚未启用。请保留现有配置，保存工作并重启对应的 DSH 后再核对。[查看本地安装、验证和回滚步骤](docs/redesign.md)
 
