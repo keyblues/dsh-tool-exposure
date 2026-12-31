@@ -61,6 +61,14 @@ export function globToRegExp(pattern) {
 
 export const CORE_GROUP = '@official/core';
 
+// Manual rules apply to the global entries available in this scope. Previews
+// also have the global name index, including on older registries that do not
+// distinguish preset-only tools. Live catalogs already carry their origin.
+export function catalogForPolicy(config, catalog, globalNames) {
+  if (config.discovery) return catalog;
+  return catalog.filter(tool => !tool.presetOnly && !tool.agentLocal && (!globalNames || globalNames.has(tool.name)));
+}
+
 /** Stable automatic group identities are independent of tool names and registration order. */
 export function providerGroup(provider) {
   if (provider === null || provider === undefined || typeof provider.plugin !== 'string' || provider.plugin === '') {

@@ -284,16 +284,29 @@ class ToolExposureRegistry extends StepTools {
   /** Collect inherited registrations before restrictions, root filtering, and local CUA. */
   collectRecords(scope, captured) {
     const records = new Map();
+    const cuaDefaults = [];
     for (const layer of [undefined, ...scopeChainOf(scope).slice(1).reverse()]) {
+      const add = (name, record) => {
+        // The same official definition can be published both in the global
+        // catalog and explicitly by a preset. A same-name shadow is not shared.
+        const presetOnly = layer !== undefined && !(record.provider?.plugin === CUA_BUNDLE
+          && cuaDefaults.some(source => source.get(name) === record.definition));
+        records.set(name, presetOnly ? { ...record, presetOnly: true } : record);
+      };
       for (const { source, provider } of this.exposureIncludes.get(layer) || []) {
         // Previews normally need the full catalog. DSH 0.4.1's global CUA
         // fallback only applies to unbound agents, never to a preset that
         // omitted the tool. Live reads always use the captured subset.
         const fallback = layer === undefined && provider?.plugin === CUA_BUNDLE;
+        if (fallback) cuaDefaults.push(source);
         const entries = captured?.get(source) ?? (fallback ? source.getAll(scope) : source.getAll());
-        for (const definition of entries) records.set(definition.name, { definition, provider });
+        for (const definition of entries) {
+          const record = { definition, provider };
+          if (fallback && scope === undefined) record.unboundOnly = true;
+          add(definition.name, record);
+        }
       }
-      for (const [name, record] of this.exposureRecords.get(layer) || []) records.set(name, record);
+      for (const [name, record] of this.exposureRecords.get(layer) || []) add(name, record);
     }
     return records;
   }
@@ -303,6 +316,8 @@ class ToolExposureRegistry extends StepTools {
       name,
       description: typeof record.definition.description === 'string' ? record.definition.description : '',
       provider: bundleProvider(record.provider, this.extensionRows),
+      ...(record.presetOnly ? { presetOnly: true } : {}),
+      ...(record.unboundOnly ? { unboundOnly: true } : {}),
       // Only live policies need the identity. Never serialize executable definitions.
       ...(!preview && record.provider?.plugin === CUA_BUNDLE ? { definition: record.definition } : {}),
       ...(preview && record.provider?.mcpServer

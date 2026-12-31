@@ -908,6 +908,56 @@ check('scope preview: disabling discovery removes inherited tools before saving'
   if (currentSaveButton().props.disabled !== true) throw new Error('round trip should return to clean state');
 });
 
+const desktopProvider = { plugin: '@deepseek-ai/dsh-cua-bundle', official: true };
+const programTool = { name: 'cua_run_code', provider: desktopProvider };
+const rawTool = { name: 'cua', provider: desktopProvider };
+for (const compact of [false, true]) {
+  const inventory = await Host.buildInventory({
+    tools: {
+      toolCatalog: () => [programTool],
+      presetToolCatalog: (_presets, id) => ({ standard: [programTool], ptc: [rawTool], chat: [] })[id],
+    },
+    get(name) {
+      if (name === 'agentPresets') return { list: () => ['standard', 'ptc', 'chat'].map((id, order) => ({ id, order })) };
+      if (name === 'configEditor') return { edit() {}, entries: () => [{ options: { id: Host.ROW_ID } }] };
+    },
+  }, Host.normalizeConfig({
+    discovery: false, sources: { desktop: { label: '桌面', match: ['cua*'] } },
+    roles: {
+      standard: { groups: { desktop: 'off' } },
+      ptc: { tools: { cua_run_code: 'off' } },
+      absent: { tools: { cua_run_code: 'off' } },
+    },
+  }), { compact });
+  await mountInventory(JSON.parse(JSON.stringify(inventory)));
+  check('manual scope: no phantom fallback after role and draft changes, compact=' + compact, () => {
+    if (namedSwitch('桌面 ·')?.props['aria-checked'] !== false) throw new Error('actual program missing');
+    for (const i of [1, 2]) {
+      click(nodesBy(node => hasClass(node, 'tx-roleCard'))[i]);
+      renderOnce();
+      if (groupNames().length || texts().includes('cua_run_code')) throw new Error('unbound default leaked into a role');
+      click(namedSwitch('按提供插件自动分组'));
+      renderOnce();
+      if (groupNames().length !== (i === 1 ? 1 : 0)) throw new Error('wrong scoped catalog in automatic draft');
+      click(namedSwitch('按提供插件自动分组'));
+      renderOnce();
+      if (groupNames().length || !currentSaveButton().props.disabled) throw new Error('manual round trip changed the policy');
+    }
+    click(nodesBy(node => hasClass(node, 'tx-disclosure') && node.children.includes('管理工具组'))[0]);
+    renderOnce();
+    click(nodesBy(node => node.props['aria-label'] === '删除工具组 桌面')[0]);
+    renderOnce();
+  });
+  click(currentSaveButton());
+  await settle();
+  check('manual scope: removing a group preserves unrelated tool rules, compact=' + compact, () => {
+    const { roles } = lastSavedDraft();
+    if (roles.ptc?.tools.cua_run_code !== 'off' || roles.absent?.tools.cua_run_code !== 'off') {
+      throw new Error('removed an override outside the manual group');
+    }
+  });
+}
+
 /* -------------------- preset display copy and stable ids -------------------- */
 
 const displayRoster = [

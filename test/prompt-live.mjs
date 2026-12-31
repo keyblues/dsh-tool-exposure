@@ -539,6 +539,14 @@ try {
       assert.equal(messagesTextOf(request).includes('computer-use'), enabled, label);
     }
     console.log('PASS prompt live: an unrelated cua cannot advertise the official program or its skill');
+    const ptc = roleOverlay('open', { id: 'ptc', name: '@deepseek-ai/dsh-tool-registry-ptc' },
+      { name: 'cua', enabled: false, manual: true });
+    const { request } = await runHeadless('manual group cannot claim preset-only raw CUA', ['--patch', ptc]);
+    assert.deepEqual([...toolNamesOf(request)], ['run_code']);
+    assert.match(systemPromptOf(request), /tools\.cua:/);
+    assert.doesNotMatch(systemPromptOf(request), /cua_run_code/);
+    assert.match(messagesTextOf(request), /computer-use/);
+    console.log('PASS prompt live: manual groups leave preset-only PTC bindings and skill available');
   }
 } finally {
   await new Promise((closed) => mock.close(closed));

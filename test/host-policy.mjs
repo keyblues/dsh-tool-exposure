@@ -1012,6 +1012,43 @@ check('buildInventory: full role catalogs remain available when saved discovery 
   eq(manualCatalogInventory.roles[0].managed, 0, 'saved manual policy stays global-only');
 });
 
+const manualRules = T.normalizeConfig({
+  discovery: false, sources: { desktop: { match: ['cua*'] }, common: { match: ['read'] } },
+  roles: { standard: { groups: { desktop: 'off' } }, ptc: { groups: { desktop: 'off' } } },
+});
+const sharedRead = { name: 'read' };
+const sharedProgram = { name: 'cua_run_code', provider: { plugin: cuaBundle, official: true } };
+const manualCtx = {
+  tools: {
+    toolCatalog: () => [sharedProgram, sharedRead],
+    inspectPreset: async (_presets, id) => ({
+      catalog: id === 'chat' ? [] : [id === 'ptc' ? { ...sharedProgram, name: 'cua' } : sharedProgram, sharedRead],
+      rootRestricted: id === 'chat',
+    }),
+  },
+  get: name => name === 'agentPresets' ? { list: () => ['standard', 'ptc', 'chat'].map(id => ({ id })) } : undefined,
+};
+const manualFull = await T.buildInventory(manualCtx, manualRules);
+const manualRefs = await T.buildInventory(manualCtx, manualRules, { compact: true });
+const manualResults = await Promise.all(['standard', 'ptc', 'chat', null].map(id => T.buildEffective(manualCtx, manualRules, id)));
+const fallbackCtx = { ...manualCtx, tools: { toolCatalog: () => [{ ...sharedProgram, unboundOnly: true }, sharedRead] } };
+const fallbackInventory = await T.buildInventory(fallbackCtx, manualRules);
+const fallbackEffective = await T.buildEffective(fallbackCtx, manualRules, 'standard');
+check('manual groups: count only global tools actually offered to the selected role', () => {
+  for (const inventory of [manualFull, manualRefs]) {
+    eq(inventory.roles.map(role => [role.id, role.visible, role.hidden]), [
+      ['chat', 0, 0], ['ptc', 1, 0], ['standard', 1, 1],
+    ], 'per-role counts');
+    eq(inventory.roleTools.chat, [], 'root can remove all global tools');
+    eq(inventory.roleTools.ptc[0].source, null, 'scoped tool has no manual owner');
+  }
+  eq(manualResults.map(row => [row.visible, row.hidden]), [
+    [['read'], ['cua_run_code']], [['read'], []], [[], []], [['cua_run_code', 'read'], []],
+  ], 'effective and unbound views');
+  eq(fallbackInventory.roleTools.standard.map(tool => tool.name), ['read'], 'a missing inspector cannot confirm a preset CUA entry');
+  eq(fallbackEffective.hidden, [], 'a missing inspector cannot assign the unbound fallback');
+});
+
 /* ----------------------- route handler integration --------------------- */
 
 function fakeResponse() {

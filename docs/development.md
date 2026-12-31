@@ -42,7 +42,7 @@ DSH 0.4 将单项注册查询从 `registered()` 改为公开的 `getRegistration
 
 宿主在插件管理器就绪或发出 `plugin-manager/changed` 后读取已启用的官方扩展声明。用注册行 ID 与模块名共同定位组合包，缓存结果并在归属变化时刷新目录。没有插件管理器时按实际注册包名和已知模块映射归组。
 
-DSH `0.4.1-alpha.1` 提供 `cuaTools` 时，`@deepseek-ai/dsh-tool-cua` 在预设上注册继承工具。读取全局 CUA 提供方时传入当前作用域，避免把仅供未绑定 Agent 使用的默认工具带进预设。旧宿主在 `agent/created` 时注册会话工具，临时预览没有该事件，仍通过 `computerUse` 和平台配置推断名称。实际会话始终使用已注册的工具。
+DSH `0.4.1-alpha.1` 提供 `cuaTools` 时，`@deepseek-ai/dsh-tool-cua` 在预设上注册继承工具。读取全局 CUA 提供方时传入当前作用域，避免把仅供未绑定 Agent 使用的默认工具带进预设。预设显式提供同一份官方定义时才沿用对应的全局手工规则。清单中的 `presetOnly` 标记帮助页面在切换发现模式时排除预设或会话专属项。旧宿主在 `agent/created` 时注册会话工具，临时预览没有该事件，仍通过 `computerUse` 和平台配置推断名称。实际会话按官方定义核对当轮声明、PTC 绑定及执行宿主的 `origin` 链。
 
 读取预设目录时，宿主挂载临时作用域并在读取后释放。创建会话或子代理时，把策略快照保存在当前配置档案的 `dsh-tool-exposure/session-policies/`。恢复会话时按会话 ID 和创建时间读取同一份快照。切换角色、变更预设或注册新工具后，宿主按当前绑定的角色和会话快照重新计算可见性。未绑定预设时，立即使用未列出角色的规则。停用插件会解除已加载会话的限制，重新启用或配置热重载时会恢复已有快照，并重试尚未完成的读取或写入。
 
@@ -75,7 +75,7 @@ DSH 0.3 和 0.4 的清单将官方加载器目录中可识别的工具名放在�
 
 `engines.dsh` 和两项 DSH peer 的 0.4 范围均为 `>=0.4.0-alpha.1 <0.4.1-0 || >=0.4.1-alpha.1 <0.5.0-0`。DSH 的 `evaluatePluginCompatibility` 允许预发布版本，npm 默认的 semver 匹配还要求显式包含相同主、次、补丁版本的预发布比较项。集成测试同时核对宿主准入、两个 peer 范围和上下边界。
 
-`0.4.1-alpha.1` 的 `agentPresets.list()` 仍包含选择器隐藏的预设。只从 `remoteExportList()` 补充默认项、`unavailable` 和 `legacyIds`，避免把旧别名当成新角色。目录预览用临时作用域，真实会话通过 `agentPresets.select()` 切换。策略使用 `composedPreset()` 返回的当前 ID。headless 默认只声明 `run_code`，测试同时核对 SDK 绑定、显式原生入口、预设电脑操作和恢复会话。
+`0.4.1-alpha.1` 的 `agentPresets.list()` 仍包含选择器隐藏的预设。只从 `remoteExportList()` 补充默认项、`unavailable` 和 `legacyIds`，避免把旧别名当成新角色。宿主按预设注册表是否提供 `config.legacyEnabled` 向清单写入 `agentMode`，即使没有传统预设也能识别新版文案。目录预览用临时作用域，真实会话通过 `agentPresets.select()` 切换。策略使用 `composedPreset()` 返回的当前 ID。headless 默认只声明 `run_code`，测试同时核对 SDK 绑定、显式原生入口、预设电脑操作和恢复会话。
 
 0.4 测试档案启用官方会话搜索扩展。核对原生声明与 PTC 绑定时，同时检查独立的 `tool:session-query` 说明。RC.1 的 CUA 技能目录在捕获工具快照前生成。每次查询内置技能时刷新一次角色策略，再核对当前原生根注册表或 PTC 入口和绑定。手工分组未覆盖会话工具时也会检查宿主是否仍提供 CUA。刷新失败时沿用上次生效的策略，缺少可用策略或根注册表读取失败时隐藏内置技能。实际工具查询仍须通过当轮策略检查。组装系统提示词时再按当轮快照核对 `computer-use:dsh-cua`。
 

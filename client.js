@@ -101,6 +101,14 @@ window.__ModuleLoader__.load({
 
     const CORE_GROUP = '@official/core';
 
+    // Manual rules apply to the global entries available in this scope. Previews
+    // also have the global name index, including on older registries that do not
+    // distinguish preset-only tools. Live catalogs already carry their origin.
+    function catalogForPolicy(config, catalog, globalNames) {
+      if (config.discovery) return catalog;
+      return catalog.filter(tool => !tool.presetOnly && !tool.agentLocal && (!globalNames || globalNames.has(tool.name)));
+    }
+
     /** Stable automatic group identities are independent of tool names and registration order. */
     function providerGroup(provider) {
       if (provider === null || provider === undefined || typeof provider.plugin !== 'string' || provider.plugin === '') {
@@ -353,7 +361,7 @@ window.__ModuleLoader__.load({
         ungroupedEmpty: 'No ungrouped tool.',
         globalTitle: 'Global',
         discoveryTitle: 'Group by providing plugin',
-        discoveryHint: 'Keep DSH core tools together. Group extensions by plugin and MCP tools by server, including preset clients.',
+        discoveryHint: 'Group DSH core tools together, extensions by plugin and MCP tools by server. When off, custom groups manage only global tools available to this role.',
         unlistedLabel: 'Roles without their own entry',
         unlistedOpen: 'Unrestricted',
         unlistedClosed: 'No managed tools',
@@ -515,7 +523,7 @@ window.__ModuleLoader__.load({
         ungroupedEmpty: '没有未归组的工具。',
         globalTitle: '全局',
         discoveryTitle: '按提供插件自动分组',
-        discoveryHint: '合并 DSH 基础工具，按插件区分扩展，全局和预设内的 MCP 工具按服务器分组。',
+        discoveryHint: '合并 DSH 基础工具，按插件区分扩展，按服务器区分 MCP 工具。关闭后，自定义组仅管理当前角色可用的全局工具。',
         unlistedLabel: '没有单独配置的角色',
         unlistedOpen: '不限制',
         unlistedClosed: '看不到受管工具',
@@ -1442,7 +1450,10 @@ window.__ModuleLoader__.load({
             const groups = { ...role.groups };
             delete groups[id];
             const tools = { ...role.tools };
-            for (const name of detachedTools) delete tools[name];
+            // A global name can be absent or owned by a preset in another
+            // role. Removing this group must not delete that role's override.
+            const owner = catalogs.roles.get(roleId)?.index.owner;
+            for (const name of detachedTools) if (owner?.get(name) === id) delete tools[name];
             roles[roleId] = { ...role, groups, tools };
           }
           return { ...current, sources, roles };
@@ -1517,8 +1528,8 @@ window.__ModuleLoader__.load({
         const valid = rows => (Array.isArray(rows) ? rows : []).filter(tool =>
           typeof tool?.name === 'string' && tool.name && tool.name !== 'run_code');
         const servers = (inventory.mcpServers ?? []).map(item => item?.name);
-        const make = (rows, roleServers = servers) => {
-          const catalog = valid(rows);
+        const make = (rows, roleServers = servers, globalNames) => {
+          const catalog = catalogForPolicy(draft, valid(rows), globalNames);
           const index = buildToolIndex(draft, catalog.map(tool => tool.name), catalog, roleServers);
           // Preview deferred switches without pretending their names are
           // already registered, or changing the server's prompt decision.
@@ -1547,8 +1558,9 @@ window.__ModuleLoader__.load({
           if (typeof role?.id !== 'string' || !role.id) continue;
           const roleServers = draft.discovery && role.completePrompt ? []
             : draft.discovery && role.scopedServers?.length ? [...servers, ...role.scopedServers] : servers;
-          const rows = draft.discovery && Object.hasOwn(inventory.roleTools ?? {}, role.id) ? inventory.roleTools[role.id] : null;
-          roles.set(role.id, rows ? make(rows, roleServers) : (roleServers === servers ? global : make(inventory.globalTools ?? inventory.tools, roleServers)));
+          const rows = Object.hasOwn(inventory.roleTools ?? {}, role.id) ? inventory.roleTools[role.id] : null;
+          roles.set(role.id, rows ? make(rows, roleServers, global.index.providers)
+            : (roleServers === servers ? global : make(inventory.globalTools ?? inventory.tools, roleServers)));
         }
         return { global, roles };
       }, [inventory, draft?.discovery, draft?.sources]);

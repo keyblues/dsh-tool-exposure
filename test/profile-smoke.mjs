@@ -499,6 +499,27 @@ export function apply(ctx) {
     assert.equal(inventory.editable, true);
     assert.match(inventory.configVersion, /^[a-f0-9]{64}$/);
     const originalDraft = { sources: {}, discovery: true, unlisted: 'open', roles: {} };
+    if (candidateActive && cli.version.startsWith('0.4.1') && expectCua) {
+      const ids = ['standard', 'ptc', 'chat', 'minimal', 'review-assistant'];
+      const manual = await save({
+        configVersion: inventory.configVersion, discovery: false, sources: { desktop: { match: ['cua*'] } },
+        roles: Object.fromEntries(ids.map(id => [id, { groups: { desktop: 'off' } }])),
+      });
+      assert.equal(manual.body.saved, true);
+      const scoped = await (await fetch(origin + routePath + '/inventory', { headers })).json();
+      assert.equal(scoped.discovery, false);
+      for (const id of ids) {
+        const row = scoped.roles.find(role => role.id === id);
+        const result = await (await fetch(origin + routePath + '/effective?role=' + id, { headers })).json();
+        const hidden = id === 'standard' ? ['cua_run_code'] : [];
+        assert.deepEqual([row.managed, row.visible, row.hidden], [hidden.length, 0, hidden.length], id);
+        assert.deepEqual(result.hidden, hidden, id);
+        assert.deepEqual(result.visible, [], id);
+      }
+      const restored = await save({ ...originalDraft, configVersion: manual.body.configVersion });
+      assert.equal(restored.body.configVersion, inventory.configVersion);
+      console.log('PASS profile: manual CUA counts and effective tools agree with each role after save');
+    }
     const legacyGroups = {
       icp: { label: 'ICP 备案', match: ['icp_*'] },
       hdc: { label: '鸿蒙设备与 DevEco', match: ['hdc_*'] },

@@ -1,4 +1,4 @@
-import { buildToolIndex, resolveRolePolicy, roleEntryOf, serverVisibleInView, isObject, MCP_SERVER_NAME, SOURCE_ID_PATTERN } from '../policy.js';
+import { buildToolIndex, catalogForPolicy, resolveRolePolicy, roleEntryOf, serverVisibleInView, isObject, MCP_SERVER_NAME, SOURCE_ID_PATTERN } from '../policy.js';
 import { CUA_BUNDLE } from '../providers.js';
 import { TAG, ROW_ID, optionalService } from './services.js';
 import { configTarget, configVersion, isValidRoleId } from './config.js';
@@ -7,6 +7,7 @@ import { cuaPreview, withCua } from './cua.js';
 function sameTool(a, b) {
   if (a === b) return true;
   if (a.name !== b.name || a.description !== b.description) return false;
+  if (a.presetOnly !== b.presetOnly || a.agentLocal !== b.agentLocal) return false;
   if (a.deferredTools !== b.deferredTools && (a.deferredTools?.length !== b.deferredTools?.length
     || a.deferredTools?.some((name, i) => name !== b.deferredTools[i]))) return false;
   const x = a.provider, y = b.provider;
@@ -258,13 +259,16 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   const presets = optionalService(ctx, 'agentPresets');
   const roleCatalogs = new Map();
   const global = globalCatalog ?? [];
+  // A failed mount has no evidence of a preset CUA entry. Keep the global
+  // default available for unbound agents without assigning it to this role.
+  const fallback = global.filter(tool => !tool.unboundOnly);
   const preview = cuaPreview(ctx, global);
   const canInspectPresets = typeof tools.inspectPreset === 'function' || typeof tools.presetToolCatalog === 'function';
   if (config.discovery && !canInspectPresets) {
     diagnostics.push({ level: 'warn', text: '工具来源跟踪服务尚未加载；当前仅显示全局工具，来源记为未知。请通过插件管理安装完整组合包并重启 DSH。' });
   }
   for (const role of roles) {
-    let catalog = global;
+    let catalog = fallback;
     role.catalogComplete = globalCatalog !== null && !role.broken && canInspectPresets;
     if (!role.broken && presets && canInspectPresets) {
       const cuaCandidate = preview ? preview(role.id) : null;
@@ -300,7 +304,11 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
     for (const role of roles) role.catalogComplete = false;
     diagnostics.push({ level: 'warn', text: 'MCP 名单读取不完整，已暂停未匹配规则清理。' });
   }
-  const indexOf = (items, servers = serverNames) => buildToolIndex(config, items.map(tool => tool.name), items, servers);
+  const positions = new Map(global.map((tool, i) => [tool.name, i]));
+  const indexOf = (items, servers = serverNames) => {
+    const catalog = catalogForPolicy(config, items, positions);
+    return buildToolIndex(config, catalog.map(tool => tool.name), catalog, servers);
+  };
   const indexes = new Map([...catalogs].map(items => [items, indexOf(items)]));
   const completeIndexes = new Map();
   const roleIndexOf = (items, role) => {
@@ -348,7 +356,7 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   // against the current draft and complete catalogs, never prunes on read.
   const roleViews = roles.map((role) => {
     const entry = roleEntryOf(config, role.id);
-    const roleIndex = config.discovery ? roleIndexOf(roleCatalogs.get(role.id), role) : globalIndex;
+    const roleIndex = roleIndexOf(roleCatalogs.get(role.id), role);
     const policy = resolveRolePolicy(config, role.id, roleIndex);
     return {
       id: role.id,
@@ -373,10 +381,10 @@ async function buildInventory(ctx, config, { compact = false } = {}) {
   });
 
   const providerDisplay = makeProviderDisplay(ctx);
-  const positions = new Map(global.map((tool, i) => [tool.name, i]));
   const project = (tool, index) => ({
     name: tool.name, source: index.owner.get(tool.name) ?? null,
     description: tool.description, provider: providerDisplay.project(tool.provider),
+    ...(tool.presetOnly || tool.agentLocal ? { presetOnly: true } : {}),
     ...(tool.deferredTools?.length ? { deferredTools: tool.deferredTools } : {}),
   });
   const globalTools = global.map(tool => project(tool, globalIndex));
@@ -464,10 +472,11 @@ async function buildEffective(ctx, config, roleId) {
   const roles = await listRoles(ctx);
   const role = typeof roleId === 'string' && roleId !== '' ? roleId : null;
   const known = role === null ? false : roles.some((item) => item.id === role);
+  if (known) catalog = global.filter(tool => !tool.unboundOnly);
   const presets = optionalService(ctx, 'agentPresets');
   let completePrompt = false;
   let scopedServers = [];
-  if (config.discovery && (typeof tools.inspectPreset === 'function' || typeof tools.presetToolCatalog === 'function')) {
+  if (typeof tools.inspectPreset === 'function' || typeof tools.presetToolCatalog === 'function') {
     const preview = cuaPreview(ctx, catalog);
     const cuaCandidate = preview ? preview(role) : null;
     if (known && presets && typeof tools.inspectPreset === 'function') {
@@ -481,6 +490,7 @@ async function buildEffective(ctx, config, roleId) {
       if (cuaCandidate) catalog = withCua(catalog, cuaCandidate);
     }
   }
+  catalog = catalogForPolicy(config, catalog, config.discovery ? undefined : new Set(global.map(tool => tool.name)));
   const serverNames = completePrompt ? [] : [...new Set([...discoverMcpServers(ctx, [global, catalog]), ...scopedServers])].sort();
   const index = buildToolIndex(config, catalog.map((tool) => tool.name), catalog, serverNames);
   const policy = resolveRolePolicy(config, role, index);

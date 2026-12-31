@@ -500,8 +500,12 @@ try {
         const group = '@plugin/@deepseek-ai/dsh-cua-bundle';
         const module = '@deepseek-ai/dsh-tool-cua';
         const defaults = new pipeline.AgentToolRegistry();
-        const fallback = definition('cua_run_code');
-        const removeDefault = defaults.register(fallback);
+        // DSH publishes the very same program via the unbound registry and
+        // enabled native presets. A different role may offer only raw cua.
+        const owner = presetB.ctx.extend({ [entryKey]: { options: { name: module } } });
+        const program = new PtcToolRegistry(owner, { name: 'cua_run_code', runtime: { language: 'typescript' } });
+        const fallback = program.get('cua_run_code');
+        const removeDefault = defaults.include(program);
         const platform = root.extend({ [entryKey]: { options: { name: '@deepseek-ai/dsh-cua-windows' } } });
         const detach = platform.tools.include(defaults);
         const removeService = root.provide('cuaTools', {});
@@ -513,9 +517,11 @@ try {
         const { agent: viewer } = openAgent();
         const names = rows => rows.filter(tool => tool.source === group).map(tool => tool.name);
         const raw = register(presetA.ctx, module, 'cua');
-        const owner = presetB.ctx.extend({ [entryKey]: { options: { name: module } } });
-        const program = new PtcToolRegistry(owner, { name: 'cua_run_code', runtime: { language: 'typescript' } });
         const removeProgram = owner.tools.include(program);
+        const manualOff = Host.normalizeConfig({
+          discovery: false, sources: { desktop: { match: ['cua*'] } },
+          roles: { reviewer: { groups: { desktop: 'off' } }, other: { groups: { desktop: 'off' } } },
+        });
         try {
           defaults.set(viewer, [fallback.name]);
           Host.applyAgentPolicy(root, viewer, rules, { force: true });
@@ -525,8 +531,24 @@ try {
           assert.deepEqual(names(inventory.roleTools.reviewer), ['cua']);
           assert.deepEqual(names(inventory.roleTools.other), ['cua_run_code']);
           assert.deepEqual((await Host.buildEffective(root, rules, 'other')).hidden, ['cua_run_code']);
+          for (const compact of [false, true]) {
+            const catalog = await Host.buildInventory(root, manualOff, { compact });
+            assert.deepEqual(catalog.roles.map(role => [role.id, role.managed, role.hidden]).sort(), [
+              ['other', 1, 1], ['reviewer', 0, 0],
+            ]);
+            assert.ok(!JSON.stringify(catalog).includes('"definition"'), 'live definitions stay off the wire');
+          }
+          assert.deepEqual((await Host.buildEffective(root, manualOff, null)).visible, ['cua_run_code']);
+          assert.deepEqual((await Host.buildEffective(root, manualOff, 'other')).hidden, ['cua_run_code']);
+          assert.deepEqual((await Host.buildEffective(root, manualOff, 'reviewer')).hidden, []);
+          Host.applyAgentPolicy(root, viewer, manualOff, { force: true });
+          assert.ok(tools.get(fallback.name, viewer));
           defaults.set(viewer, []);
           const link = bindScopeParent(viewer, presetA.key);
+          assert.ok(tools.get('cua', viewer), 'manual custom groups leave the preset-only raw tool alone');
+          assert.equal(Host.readAgentState(viewer, Host.POLICY_VIEW).hidden.size, 0);
+          assert.equal(Host.shouldHideCuaForScope(root, viewer), false);
+          Host.applyAgentPolicy(root, viewer, rules, { force: true });
           assert.deepEqual(await schemaNames(viewer), ['cua']);
           assert.equal(Host.shouldHideCuaForScope(root, viewer), false);
           link.rebind(presetB.key);
@@ -534,10 +556,6 @@ try {
           assert.equal(Host.readAgentState(viewer, Host.POLICY_VIEW).hideCuaPrompt, true);
           assert.equal(Host.shouldHideCuaForScope(root, viewer), true);
           const ordinary = register(presetB.ctx, 'fixture-ordinary', 'cua');
-          const manualOff = Host.normalizeConfig({
-            discovery: false, sources: { desktop: { match: ['cua*'] } },
-            roles: { other: { groups: { desktop: 'off' } } },
-          });
           Host.applyAgentPolicy(root, viewer, manualOff, { force: true });
           assert.ok(tools.get('cua', viewer), 'the scoped ordinary tool stays available');
           assert.equal(tools.get('cua_run_code', viewer), undefined);
@@ -557,6 +575,30 @@ try {
           const without = await Host.buildInventory(root, rules);
           assert.deepEqual(names(without.roleTools.other), []);
           assert.deepEqual((await Host.buildEffective(root, rules, 'other')).hidden, []);
+          assert.deepEqual((await Host.buildEffective(root, manualOff, 'other')).hidden, []);
+          const shadow = register(presetB.ctx, 'fixture-ordinary', 'cua_run_code');
+          try {
+            Host.applyAgentPolicy(root, viewer, manualOff, { force: true });
+            assert.ok(tools.get('cua_run_code', viewer), 'the fallback cannot claim an unrelated preset tool');
+            assert.deepEqual((await Host.buildEffective(root, manualOff, 'other')).hidden, []);
+            checkCuaVisibility(viewer, true, 'a same-name replacement has no official guidance');
+          } finally {
+            await shadow.dispose();
+          }
+          let current = definition('cua_run_code');
+          const release = owner.tools.include({
+            get: name => name === current.name ? current : undefined,
+            getAll: () => [current],
+          });
+          try {
+            Host.applyAgentPolicy(root, viewer, manualOff, { force: true });
+            checkCuaVisibility(viewer, false, 'a distinct preset program is outside the global group');
+            current = definition('cua_run_code');
+            checkCuaVisibility(viewer, false, 'an in-place replacement keeps its own official skill');
+            assert.deepEqual(guidance(), assembly.sections);
+          } finally {
+            await release();
+          }
           Host.applyAgentPolicy(root, viewer, Host.normalizeConfig({}), { force: true });
           assert.equal(tools.get('cua_run_code', viewer), undefined);
           assert.equal(Host.shouldHideCuaForScope(root, viewer), true);

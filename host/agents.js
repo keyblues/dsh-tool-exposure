@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { buildToolIndex, resolveRolePolicy, roleEntryOf } from '../policy.js';
+import { buildToolIndex, catalogForPolicy, resolveRolePolicy, roleEntryOf } from '../policy.js';
 import { CUA_BUNDLE } from '../providers.js';
 import { matchesCuaEntry } from './cua.js';
 import { readSessionPolicy, sessionPolicyPath, writeSessionPolicy } from '../session-policy.js';
@@ -139,22 +139,29 @@ function restoreAgentPolicy(ctx, agent, pending) {
 }
 
 // DSH 0.3 includes can change in place without emitting tools/change.
-// Registration and scope revisions already track provider changes. Only
-// membership per inclusion can alter the policy without a new registration.
+// Membership affects the mask. For CUA also retain definition identity so
+// replacing a program under the same name refreshes the guidance checks.
 function captureInclusions(tools, chain) {
   if (!tools.exposureIncludes?.size) return { stamp: null };
   const captured = new Map();
   const names = [];
+  let cuaEntries;
   for (const scope of [undefined, ...chain.slice(1)]) {
-    for (const { source } of tools.exposureIncludes.get(scope) ?? []) {
+    for (const { source, provider } of tools.exposureIncludes.get(scope) ?? []) {
       // A provider can offer a different subset to each agent without
       // changing its unscoped catalog, including a shadow of a global name.
       const entries = source.getAll(chain[0]);
       captured.set(source, entries);
       names.push(entries.map(tool => tool.name));
+      if (provider?.plugin === CUA_BUNDLE) (cuaEntries ??= []).push(...entries);
     }
   }
-  return { captured, stamp: JSON.stringify(names) };
+  return { captured, stamp: JSON.stringify(names), cuaEntries };
+}
+
+function sameEntries(current, previous) {
+  if (!current || !previous) return current === previous;
+  return current.length === previous.length && current.every((entry, i) => entry === previous[i]);
 }
 
 /** 显式 force 使用当前配置替换会话快照。角色和继承工具始终读取当前绑定。 */
@@ -178,20 +185,18 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   // Included registries can change their entries without calling tools.register().
   const revision = tools.catalogRevision;
   const scopeChain = tools.agentToolScopeChain?.(agent);
-  const { captured, stamp } = captureInclusions(tools, scopeChain ?? []);
+  const { captured, stamp, cuaEntries } = captureInclusions(tools, scopeChain ?? []);
   const previous = readAgentState(agent, APPLIED);
   const sameRegistry = previous?.registry === registry;
   const previousPrompt = readAgentState(agent, PROMPT_FILTER);
   const promptReady = previousPrompt !== undefined || typeof agent.ctx?.on !== 'function';
   if (!force && sameRegistry && promptReady && previous.roleId === roleId && previous.config === snapshot.config
-    && revision !== undefined && previous.revision === revision && previous.stamp === stamp) {
-    const previousChain = previous.scopeChain;
-    if (scopeChain && previousChain?.length === scopeChain.length && scopeChain.every((key, i) => key === previousChain[i])) return true;
-  }
+    && revision !== undefined && previous.revision === revision && previous.stamp === stamp
+    && sameEntries(cuaEntries, previous.cuaEntries) && scopeChain && sameEntries(scopeChain, previous.scopeChain)) return true;
 
   const live = toolCatalogOf(tools, agent, captured);
-  const catalog = snapshot.config.discovery ? live : toolCatalogOf(tools);
-  if (live === null || catalog === null) throw new Error('Unable to read the agent tool catalog');
+  if (live === null) throw new Error('Unable to read the agent tool catalog');
+  const catalog = catalogForPolicy(snapshot.config, live);
   const names = catalog.map((tool) => tool.name);
   const servers = discoverMcpServers(ctx, [catalog]);
   const index = buildToolIndex(snapshot.config, names, catalog, servers);
@@ -241,7 +246,9 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
       /* 旧作用域可能已经销毁 */
     }
   }
-  setAgentState(agent, APPLIED, { signature, roleId, dispose, registry, revision, stamp, scopeChain, config: snapshot.config, hiddenLocal });
+  setAgentState(agent, APPLIED, {
+    signature, roleId, dispose, registry, revision, stamp, cuaEntries, scopeChain, config: snapshot.config, hiddenLocal,
+  });
   // Manual groups may leave CUA unmanaged. Identify it independently of
   // group membership, using the provider in the current agent's scope.
   policy.cuaTool = live.find(tool => tool.provider?.plugin === CUA_BUNDLE
@@ -324,7 +331,7 @@ function describeAgents(ctx, config) {
     let policy = view;
     if (!policy) {
       const saved = readAgentState(agent, POLICY_SNAPSHOT)?.config ?? config;
-      const catalog = toolCatalogOf(agent.ctx.tools, saved.discovery ? agent : null) ?? [];
+      const catalog = catalogForPolicy(saved, toolCatalogOf(agent.ctx.tools, agent) ?? []);
       policy = resolveRolePolicy(saved, role, buildToolIndex(saved, catalog.map(t => t.name), catalog));
     }
     return {
