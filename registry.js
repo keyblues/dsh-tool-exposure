@@ -303,6 +303,8 @@ class ToolExposureRegistry extends StepTools {
       name,
       description: typeof record.definition.description === 'string' ? record.definition.description : '',
       provider: bundleProvider(record.provider, this.extensionRows),
+      // Only live policies need the identity. Never serialize executable definitions.
+      ...(!preview && record.provider?.plugin === CUA_BUNDLE ? { definition: record.definition } : {}),
       ...(preview && record.provider?.mcpServer
         ? { deferredTools: deferredMcpTools(record.definition, record.provider.mcpServer) } : {}),
     }));

@@ -59,7 +59,7 @@
 
 如果自定义预设或自行覆盖过的内置预设缺少电脑操作，请检查宿主是否已启用电脑操作，并核对预设的 `config.plugins` 中是否启用了 `@deepseek-ai/dsh-tool-cua`。通过 `exposedTool` 选择 `cua` 或 `cua_run_code`。平台提供方设置了 `agentPreset: false` 时只提供原始的 `cua`。[查看官方配置示例](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.4.1-alpha.1/docs/upgrade-guide/v0.4.1-alpha.1/cua-preset-tools/guide.zh.md)
 
-切换角色后，内置的 `computer-use` 技能随当前可用的电脑操作工具更新。使用手工分组时也会检查宿主是否提供该工具。在 PTC 模式下，宿主须同时提供程序入口和相应绑定。隐藏电脑操作会一并隐藏它的说明和内置技能。项目自定义的同名技能不受影响。
+切换角色后，内置的 `computer-use` 技能随当前可用的官方电脑操作工具更新。使用手工分组时也会检查宿主是否提供该工具。在 PTC 模式下，宿主须同时提供程序入口和相应绑定。隐藏电脑操作会一并隐藏它的说明和内置技能，即使其他插件注册了名为 `cua` 或 `cua_run_code` 的普通工具。项目自定义的同名技能不受影响。
 
 ## MCP 提示词同步隐藏
 

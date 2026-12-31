@@ -210,13 +210,27 @@ export function apply(ctx) {
 }
 `);
   const file = join(taskHome, mode + '.yml');
+  if (cua?.collision) {
+    writeFileSync(join(hook, 'ordinary.js'), `
+export const inject = ['tools'];
+export function apply(ctx) {
+  ctx.tools.register({
+    name: 'cua', description: 'Unrelated preset tool',
+    parameters: { type: 'object', properties: {} },
+    output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+    async execute() { return 'ok'; },
+  });
+}
+`);
+  }
   const groups = mode === 'allow'
     ? { '@mcp/connector': 'on', '@mcp/role-only': 'on' }
     : { '@mcp/connector': 'off', '@mcp/role-only': 'off' };
   const tools = {};
   if (testSearch && !root && mode === 'open') groups['@plugin/' + sessionSearch] = 'off';
   if (testSearch && mode === 'allow') tools.session_event_read = 'on';
-  if (cua) groups['@plugin/@deepseek-ai/dsh-cua-bundle'] = cua.enabled ? 'on' : 'off';
+  if (cua) groups[cua.manual ? 'desktop' : '@plugin/@deepseek-ai/dsh-cua-bundle'] = cua.enabled ? 'on' : 'off';
+  const sources = cua?.manual ? { desktop: { match: ['cua*'] } } : {};
   // Keep the direct-tool assertions independent of the new headless default.
   const registry = root ?? (defaultPtc ? { id: 'native', name: '@deepseek-ai/dsh-tool-registry-native' } : null);
   writeFileSync(file, JSON.stringify([
@@ -226,13 +240,14 @@ export function apply(ctx) {
         id: 'custom-review', name: '自定义评审', plugins: [
           ...(registry ? [registry] : []),
           ...(cua ? [{ id: 'tool-cua', name: '@deepseek-ai/dsh-tool-cua', config: { exposedTool: cua.name } }] : []),
+          ...(cua?.collision ? [{ id: 'ordinary', name: 'fixture-mount-role/ordinary.js' }] : []),
           { id: 'role-only-client', name: '@deepseek-ai/dsh-mcp-client',
             config: { ...transportFor(archiveFixture), serverName: 'role-only', failOnStartupError: true } },
         ],
       } },
       { id: 'mount-review', name: 'fixture-mount-role' },
     ] },
-    { id: 'tool-exposure', config: { discovery: true, roles: { 'custom-review': { mode, groups, tools } } } },
+    { id: 'tool-exposure', config: { discovery: !cua?.manual, sources, roles: { 'custom-review': { mode, groups, tools } } } },
   ]));
   return file;
 }
@@ -513,6 +528,17 @@ try {
       }
     }
     console.log('PASS prompt live: preset CUA tools, instructions and runtime skills follow the saved group');
+    const native = { id: 'native', name: '@deepseek-ai/dsh-tool-registry-native' };
+    for (const [manual, collision, enabled] of [[true, false, false], [true, true, false], [true, true, true], [false, true, false]]) {
+      const overlay = roleOverlay('open', native, { name: 'cua_run_code', manual, collision, enabled });
+      const label = `native CUA manual=${manual} collision=${collision} enabled=${enabled}`;
+      const { request } = await runHeadless(label, ['--patch', overlay]);
+      assert.equal(toolNamesOf(request).has('cua'), collision, label);
+      assert.equal(toolNamesOf(request).has('cua_run_code'), enabled, label);
+      assert.equal(systemPromptOf(request).includes('cua_run_code'), enabled, label);
+      assert.equal(messagesTextOf(request).includes('computer-use'), enabled, label);
+    }
+    console.log('PASS prompt live: an unrelated cua cannot advertise the official program or its skill');
   }
 } finally {
   await new Promise((closed) => mock.close(closed));

@@ -239,7 +239,8 @@ try {
       assert.ok((await Host.buildEffective(root, policyConfig, 'reviewer')).hidden.includes('cua_run_code'));
       const { agent: chat } = openAgent(presetA.key);
       const program = new PtcToolRegistry(chat.ctx, { name: 'cua_run_code', runtime: { language: 'typescript' } });
-      const removeProgram = chat.ctx.tools.include(program);
+      const loop = chat.ctx.extend({ [entryKey]: { options: { name: '@deepseek-ai/dsh-agent-loop' } } });
+      const removeProgram = loop.tools.include(program);
       const local = register(chat.ctx, 'dsh-agent-local', 'keep_local');
       try {
         const hideCua = Host.normalizeConfig({ roles: {
@@ -271,6 +272,16 @@ try {
       } finally {
         await removeProgram();
         await local.dispose();
+      }
+      const { agent: ordinaryAgent } = openAgent(presetA.key);
+      const ordinaryLocal = register(ordinaryAgent.ctx, 'fixture-ordinary', 'cua');
+      try {
+        Host.applyAgentPolicy(root, ordinaryAgent, manual, { force: true });
+        checkCuaVisibility(ordinaryAgent, true, 'a local third-party cua does not supply a runtime skill');
+        assert.ok(tools.get('cua', ordinaryAgent));
+      } finally {
+        liveAgents.splice(liveAgents.indexOf(ordinaryAgent), 1);
+        await ordinaryLocal.dispose();
       }
       const cuaHiddenPreset = newScope();
       const cuaOpenPreset = newScope();
@@ -522,7 +533,27 @@ try {
           assert.equal(tools.registrations.get('cua_run_code', viewer), undefined);
           assert.equal(Host.readAgentState(viewer, Host.POLICY_VIEW).hideCuaPrompt, true);
           assert.equal(Host.shouldHideCuaForScope(root, viewer), true);
+          const ordinary = register(presetB.ctx, 'fixture-ordinary', 'cua');
+          const manualOff = Host.normalizeConfig({
+            discovery: false, sources: { desktop: { match: ['cua*'] } },
+            roles: { other: { groups: { desktop: 'off' } } },
+          });
+          Host.applyAgentPolicy(root, viewer, manualOff, { force: true });
+          assert.ok(tools.get('cua', viewer), 'the scoped ordinary tool stays available');
+          assert.equal(tools.get('cua_run_code', viewer), undefined);
+          checkCuaVisibility(viewer, true, 'unrelated cua cannot keep the program skill');
+          const assembly = { sections: [{ name: 'computer-use:dsh-cua', text: 'Use cua_run_code' }] };
+          const guidance = () => Host.filterMcpPresentation(assembly, Host.readAgentState(viewer, Host.POLICY_VIEW), {
+            toolStep: pipeline.ToolStep.capture(tools, viewer),
+          }).sections;
+          assert.deepEqual(guidance(), []);
+          Host.applyAgentPolicy(root, viewer, manual, { force: true });
+          checkCuaVisibility(viewer, false, 'the real native entry keeps its skill');
+          assert.deepEqual(guidance(), assembly.sections);
           await removeProgram();
+          checkCuaVisibility(viewer, true, 'the remaining ordinary tool does not provide computer use');
+          assert.deepEqual(guidance(), []);
+          await ordinary.dispose();
           const without = await Host.buildInventory(root, rules);
           assert.deepEqual(names(without.roleTools.other), []);
           assert.deepEqual((await Host.buildEffective(root, rules, 'other')).hidden, []);

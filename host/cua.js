@@ -33,15 +33,37 @@ export function cuaPreview(ctx, global) {
   return (role) => cuaTool(role === preset ? 'cua' : 'cua_run_code');
 }
 
-// Live agents use the actual contribution, never a prediction based on role.
-// CUA registers on agent.ctx, which need not carry the provider's Loader entry.
+// Older bundles register through createScope(agent.ctx, agent). The Loader
+// entry there belongs to the agent loop or is absent, even for official CUA.
+function legacyCuaOwner(owner) {
+  return !owner || owner.plugin === CUA_BUNDLE || owner.plugin === '@deepseek-ai/dsh-agent-loop';
+}
+
 export function agentCuaTool(ctx, tools, scope) {
   if (!usesAgentCua(ctx)) return null;
-  if (tools.exposureRecords.get(scope)?.has('cua')) return cuaTool('cua');
-  for (const { source } of tools.exposureIncludes.get(scope) ?? []) {
-    if (source.get('cua_run_code', scope)) return cuaTool('cua_run_code');
+  const raw = tools.exposureRecords.get(scope)?.get('cua');
+  if (raw && legacyCuaOwner(raw.provider)) {
+    return { ...cuaTool('cua'), definition: raw.definition };
+  }
+  for (const { source, provider } of tools.exposureIncludes.get(scope) ?? []) {
+    if (!legacyCuaOwner(provider)) continue;
+    const definition = source.get('cua_run_code', scope);
+    if (definition) return { ...cuaTool('cua_run_code'), definition };
   }
   return null;
+}
+
+// Execution hosts may wrap a registration. A different tool with the same
+// name must never stand in for the official entry or its instructions.
+export function matchesCuaEntry(tool, entry) {
+  if (!tool || entry?.name !== tool.name) return false;
+  if (!tool.definition || entry === tool.definition) return true;
+  const seen = new Set();
+  for (let origin = entry.origin; origin && !seen.has(origin); origin = origin.origin) {
+    if (origin === tool.definition) return true;
+    seen.add(origin);
+  }
+  return false;
 }
 
 export function withCua(catalog, tool) {

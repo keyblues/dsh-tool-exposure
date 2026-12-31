@@ -1627,6 +1627,8 @@ check('session search and CUA guidance follow the captured native or PTC step', 
   const other = { name: 'project', text: 'For session_search see our guide.' };
   const assembly = { sections: [search, cua, other] };
   const view = makeView();
+  const binding = { name: 'cua' };
+  view.cuaTool = { name: binding.name, definition: binding };
   ok(T.filterMcpPresentation(assembly, view) === assembly, 'unrestricted guidance keeps the original bytes');
   const captured = root => ({
     toolStep: {
@@ -1636,13 +1638,21 @@ check('session search and CUA guidance follow the captured native or PTC step', 
   });
   const native = T.filterMcpPresentation(assembly, view, captured({}));
   eq(native.sections, [other], 'native run_code does not imply PTC bindings');
-  const ptc = captured({ bindings: () => [{ name: 'session_event_read' }, { name: 'cua' }] });
+  const ptc = captured({ bindings: () => [{ name: 'session_event_read' }, binding] });
   const partial = T.filterMcpPresentation(assembly, view, ptc);
   eq(partial.sections.slice(1), [cua, other], 'PTC binding keeps its guidance');
   ok(partial.sections[0].text.includes('session_event_read'), 'admitted history tool mentioned');
   ok(!/session_search|session_trace/.test(partial.sections[0].text), 'unavailable history tools omitted');
   const restricted = makeView({ hidden: ['session_event_read'] });
+  restricted.cuaTool = view.cuaTool;
   eq(T.filterMcpPresentation(assembly, restricted, ptc).sections, [cua, other], 'a binding cannot widen a role rule');
+  const collision = captured({ bindings: () => [{ name: 'cua' }] });
+  eq(T.filterMcpPresentation(assembly, view, collision).sections, [other], 'a different binding cannot stand in for CUA');
+  const wrapped = { toolStep: { declarations: [{ name: 'cua', origin: binding }] } };
+  eq(T.filterMcpPresentation(assembly, view, wrapped).sections, [cua, other], 'a host-derived CUA entry keeps guidance');
+  const ordinary = { toolStep: { declarations: [{ name: 'cua' }, { name: 'cua_run_code' }] } };
+  eq(T.filterMcpPresentation(assembly, view, ordinary).sections, [other], 'matching names do not prove native ownership');
+  eq(T.filterMcpPresentation(assembly, makeView(), ptc).sections.slice(1), [other], 'no official provider in this scope');
   const restored = T.filterMcpPresentation({ sections: [other] }, view, undefined, undefined, true, assembly.sections);
   eq(restored.sections.filter(s => s.retire).map(s => s.name), [search.name, cua.name], 'retire detached guidance only');
 });

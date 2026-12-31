@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { buildToolIndex, resolveRolePolicy, roleEntryOf } from '../policy.js';
 import { CUA_BUNDLE } from '../providers.js';
+import { matchesCuaEntry } from './cua.js';
 import { readSessionPolicy, sessionPolicyPath, writeSessionPolicy } from '../session-policy.js';
 import { TAG, optionalService, liveAgents } from './services.js';
 import { promptListener, bindCuaSkillFilter, hasPromptRestrictions, offersPtcProgram } from './prompts.js';
@@ -177,7 +178,7 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
   // Included registries can change their entries without calling tools.register().
   const revision = tools.catalogRevision;
   const scopeChain = tools.agentToolScopeChain?.(agent);
-  const { captured, stamp } = captureInclusions(tools, snapshot.config.discovery ? scopeChain ?? [] : []);
+  const { captured, stamp } = captureInclusions(tools, scopeChain ?? []);
   const previous = readAgentState(agent, APPLIED);
   const sameRegistry = previous?.registry === registry;
   const previousPrompt = readAgentState(agent, PROMPT_FILTER);
@@ -188,8 +189,9 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
     if (scopeChain && previousChain?.length === scopeChain.length && scopeChain.every((key, i) => key === previousChain[i])) return true;
   }
 
-  const catalog = toolCatalogOf(tools, snapshot.config.discovery ? agent : null, captured);
-  if (catalog === null) throw new Error('Unable to read the agent tool catalog');
+  const live = toolCatalogOf(tools, agent, captured);
+  const catalog = snapshot.config.discovery ? live : toolCatalogOf(tools);
+  if (live === null || catalog === null) throw new Error('Unable to read the agent tool catalog');
   const names = catalog.map((tool) => tool.name);
   const servers = discoverMcpServers(ctx, [catalog]);
   const index = buildToolIndex(snapshot.config, names, catalog, servers);
@@ -240,11 +242,11 @@ function applyAgentPolicy(ctx, agent, config, options = {}) {
     }
   }
   setAgentState(agent, APPLIED, { signature, roleId, dispose, registry, revision, stamp, scopeChain, config: snapshot.config, hiddenLocal });
-  // The CUA program can be inherited from a preset or offered only to an
-  // unbound agent. Only the old agent-local registration bypasses restrict().
-  policy.cuaTool = snapshot.config.discovery && catalog.some(tool =>
-    tool.name === 'cua_run_code' && tool.provider?.plugin === CUA_BUNDLE) ? 'cua_run_code' : 'cua';
-  policy.hideCuaPrompt = policy.hidden.has(policy.cuaTool);
+  // Manual groups may leave CUA unmanaged. Identify it independently of
+  // group membership, using the provider in the current agent's scope.
+  policy.cuaTool = live.find(tool => tool.provider?.plugin === CUA_BUNDLE
+    && (tool.name === 'cua_run_code' || tool.name === 'cua'));
+  policy.hideCuaPrompt = policy.hidden.has(policy.cuaTool?.name);
   setAgentState(agent, POLICY_VIEW, policy);
   if (force) {
     setAgentState(agent, POLICY_SNAPSHOT, snapshot);
@@ -365,12 +367,9 @@ function shouldHideCuaForScope(ctx, scope) {
     }
     const view = readAgentState(layer, POLICY_VIEW);
     if (view === undefined) continue;
-    if (view.hideCuaPrompt) return true;
+    if (view.hideCuaPrompt || !view.cuaTool) return true;
     if (!tools) return true;
     if (!tools.selectBaseRoot) return false;
-    // Manual groups only cover global tools. An ungrouped agent can have
-    // either CUA entry, or neither while the provider is reloading.
-    const names = view.visible.has(view.cuaTool) ? [view.cuaTool] : ['cua', 'cua_run_code'];
     try {
       // Skills precede ToolStep.capture(). Use the host's root guard so both
       // PTC bindings and native registrations use the policy refreshed above.
@@ -380,9 +379,9 @@ function shouldHideCuaForScope(ctx, scope) {
         if (typeof root.bindings === 'function') {
           // A host registry can withdraw the program while its bindings remain.
           if (selected !== root && !offersPtcProgram(root, { declarations: selected.getAll(layer) })) return true;
-          return !root.bindings(layer).some(tool => names.includes(tool.name));
+          return !root.bindings(layer).some(entry => matchesCuaEntry(view.cuaTool, entry));
         }
-        return !names.some(name => selected.get(name, layer));
+        return !matchesCuaEntry(view.cuaTool, selected.get(view.cuaTool.name, layer));
       });
     } catch {
       // An unavailable root must not expose CUA or break unrelated skills.
