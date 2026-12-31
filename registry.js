@@ -1,6 +1,6 @@
 import { ToolsService } from '@deepseek-ai/dsh-tools';
 import { createScope, scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope';
-import { providerFromContext, extensionRows, bundleProvider } from './providers.js';
+import { CUA_BUNDLE, providerFromContext, extensionRows, bundleProvider } from './providers.js';
 import { agentCuaTool, withCua } from './host/cua.js';
 import { MCP_SERVER_NAME } from './policy.js';
 import { optionalService } from './host/services.js';
@@ -284,14 +284,29 @@ class ToolExposureRegistry extends StepTools {
   /** Collect inherited registrations before restrictions, root filtering, and local CUA. */
   collectRecords(scope, captured) {
     const records = new Map();
+    const cuaDefaults = [];
     for (const layer of [undefined, ...scopeChainOf(scope).slice(1).reverse()]) {
+      const add = (name, record) => {
+        // The same official definition can be published both in the global
+        // catalog and explicitly by a preset. A same-name shadow is not shared.
+        const presetOnly = layer !== undefined && !(record.provider?.plugin === CUA_BUNDLE
+          && cuaDefaults.some(source => source.get(name) === record.definition));
+        records.set(name, presetOnly ? { ...record, presetOnly: true } : record);
+      };
       for (const { source, provider } of this.exposureIncludes.get(layer) || []) {
-        // A temporary preset mount has no model or credentials. Use the
-        // provider's complete catalog for previews, and the captured subset
-        // for real agents whose provider has evaluated availability.
-        for (const definition of captured?.get(source) ?? source.getAll()) records.set(definition.name, { definition, provider });
+        // Previews normally need the full catalog. DSH 0.4.1's global CUA
+        // fallback only applies to unbound agents, never to a preset that
+        // omitted the tool. Live reads always use the captured subset.
+        const fallback = layer === undefined && provider?.plugin === CUA_BUNDLE;
+        if (fallback) cuaDefaults.push(source);
+        const entries = captured?.get(source) ?? (fallback ? source.getAll(scope) : source.getAll());
+        for (const definition of entries) {
+          const record = { definition, provider };
+          if (fallback && scope === undefined) record.unboundOnly = true;
+          add(definition.name, record);
+        }
       }
-      for (const [name, record] of this.exposureRecords.get(layer) || []) records.set(name, record);
+      for (const [name, record] of this.exposureRecords.get(layer) || []) add(name, record);
     }
     return records;
   }
@@ -301,6 +316,10 @@ class ToolExposureRegistry extends StepTools {
       name,
       description: typeof record.definition.description === 'string' ? record.definition.description : '',
       provider: bundleProvider(record.provider, this.extensionRows),
+      ...(record.presetOnly ? { presetOnly: true } : {}),
+      ...(record.unboundOnly ? { unboundOnly: true } : {}),
+      // Only live policies need the identity. Never serialize executable definitions.
+      ...(!preview && record.provider?.plugin === CUA_BUNDLE ? { definition: record.definition } : {}),
       ...(preview && record.provider?.mcpServer
         ? { deferredTools: deferredMcpTools(record.definition, record.provider.mcpServer) } : {}),
     }));
@@ -388,14 +407,17 @@ class ToolExposureRegistry extends StepTools {
 
 // On hot enable, Cordis stops exposing the old service before its dependent
 // agents finish unloading. The name stays reserved until that fiber settles.
-// The traced service's .ctx belongs to the caller, so await the original owner.
+// Cordis 4.3.1-alpha.2 dropped get(name, false). Its scoped registry still
+// exposes the outgoing implementation. Older hosts return a traced service
+// whose .ctx belongs to the caller, so unwrap it before awaiting the owner.
 export default {
   name: 'ToolExposureRegistry',
   inject: ToolsService.inject,
   Config: ToolsService.Config,
   async apply(ctx, config) {
     if (!ctx.get('tools')) {
-      const previous = ctx.get('tools', false)?.[Symbol.for('cordis.original')];
+      const previous = ctx[Symbol.for('cordis.services')]?._getImpl?.('tools', false)?.value
+        ?? ctx.get('tools', false)?.[Symbol.for('cordis.original')];
       if (previous instanceof ToolsService) await previous.ctx.fiber.await();
     }
     const registry = new ToolExposureRegistry(ctx, config);

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isObject, MCP_SERVER_NAME, serverVisibleInView } from '../policy.js';
 import { TAG, optionalService } from './services.js';
+import { matchesCuaEntry } from './cua.js';
 
 /** dsh-mcp-resources 注册的服务器名单 section 名。 */
 const RESOURCE_SECTION = 'mcp-resource-servers';
@@ -174,7 +175,7 @@ function filterLoaderCatalog(text, server, overrides) {
   return kept ? filtered.join('\n') : null;
 }
 
-const stepNames = new WeakMap();
+const stepAdmissions = new WeakMap();
 
 // Execution hosts can wrap the program or replace it with an unrelated tool.
 // Let the PTC registry recognize its own entry and any host-derived copies.
@@ -184,23 +185,39 @@ export function offersPtcProgram(root, step) {
     ? root.declaredBy(step) : step.declarations.some(tool => tool.name === 'run_code');
 }
 
-export function admittedToolNames(context) {
-  const step = context?.toolStep;
-  if (!step) return context?.toolSet?.view?.(context?.scope) ?? null;
-  const cached = stepNames.get(step);
+function stepAdmission(step) {
+  const cached = stepAdmissions.get(step);
   if (cached) return cached;
-  const names = new Set(step.declarations.map((tool) => tool.name));
+  const names = new Set();
+  const cua = [];
+  const admit = tool => {
+    names.add(tool.name);
+    if (tool.name === 'cua' || tool.name === 'cua_run_code') cua.push(tool);
+  };
+  for (const tool of step.declarations) admit(tool);
   // PTC declares run_code at the root. Its callable tools are step bindings.
   if (names.has('run_code')) {
     const tools = step.agent.ctx.tools;
     const root = tools.selectBaseRoot?.(step.agent);
     // A native tool named run_code does not admit the rest of the registry.
     if (offersPtcProgram(root, step)) {
-      for (const tool of root.bindings(step.agent, step)) names.add(tool.name);
+      for (const tool of root.bindings(step.agent, step)) admit(tool);
     }
   }
-  stepNames.set(step, names);
-  return names;
+  const result = { names, cua };
+  stepAdmissions.set(step, result);
+  return result;
+}
+
+export function admittedToolNames(context) {
+  return context?.toolStep ? stepAdmission(context.toolStep).names : context?.toolSet?.view?.(context?.scope) ?? null;
+}
+
+function admitsCua(view, context, names) {
+  if (view.hideCuaPrompt || !view.cuaTool) return false;
+  if (!names) return !context?.toolStep && !context?.toolSet;
+  if (!context?.toolStep) return names.has(view.cuaTool.name);
+  return stepAdmission(context.toolStep).cua.some(entry => matchesCuaEntry(view.cuaTool, entry));
 }
 
 /**
@@ -243,8 +260,7 @@ function filterMcpPresentation(assembly, view, context, origins, incremental = f
         admittedTools = null;
       }
     }
-    if (name === CUA_SECTION && (view.hideCuaPrompt
-      || (admittedTools && !admittedTools.has('cua') && !admittedTools.has('cua_run_code')))) {
+    if (name === CUA_SECTION && !admitsCua(view, context, admittedTools)) {
       hide(section);
       continue;
     }

@@ -101,6 +101,14 @@ window.__ModuleLoader__.load({
 
     const CORE_GROUP = '@official/core';
 
+    // Manual rules apply to the global entries available in this scope. Previews
+    // also have the global name index, including on older registries that do not
+    // distinguish preset-only tools. Live catalogs already carry their origin.
+    function catalogForPolicy(config, catalog, globalNames) {
+      if (config.discovery) return catalog;
+      return catalog.filter(tool => !tool.presetOnly && !tool.agentLocal && (!globalNames || globalNames.has(tool.name)));
+    }
+
     /** Stable automatic group identities are independent of tool names and registration order. */
     function providerGroup(provider) {
       if (provider === null || provider === undefined || typeof provider.plugin !== 'string' || provider.plugin === '') {
@@ -278,13 +286,18 @@ window.__ModuleLoader__.load({
         clearFilters: 'Clear filters',
         noMatches: 'No tools match these filters.',
         matchCount: '{count} matching tools',
+        matchCountOne: '{count} matching tool',
         toolCount: '{count} tools',
+        toolCountOne: '{count} tool',
         filterHint: 'Group switches affect the whole group.',
         expandAll: 'Expand all',
         collapseAll: 'Collapse all',
         statVisible: 'Visible tools',
+        statVisibleOne: 'Visible tool',
         statHidden: 'Hidden tools',
+        statHiddenOne: 'Hidden tool',
         statGroups: 'Tool groups',
+        statGroupsOne: 'Tool group',
         advanced: 'Advanced settings',
         draftKept: 'Your draft is kept when you return to the conversation.',
         loading: 'Loading…',
@@ -296,6 +309,8 @@ window.__ModuleLoader__.load({
         roleMeta: '{mode} · {visible}/{managed} visible',
         roleUnconfigured: 'not configured',
         roleDefault: 'default',
+        roleHidden: 'Not listed',
+        roleHiddenHint: 'This preset is hidden in the new session picker. You can still edit its tool rules.',
         roleBroken: 'activation failed',
         roleReset: 'Use global default',
         roleResetHint: 'Remove this role entry and inherit the global default again.',
@@ -307,6 +322,10 @@ window.__ModuleLoader__.load({
         presetChatDescription: 'A conversation close to DeepSeek Chat on the web. It searches the web and reads links as needed, and does not read or change files or run commands.',
         presetPtcName: 'PTC mode',
         presetPtcDescription: 'All Standard mode capabilities, with programmatic tool calling for batch processing and result analysis.',
+        presetAgentName: 'Agent Mode',
+        presetAgentDescription: 'Work with code, documents and data using tools through run_code.',
+        presetLegacyName: 'Legacy mode',
+        presetLegacyDescription: 'Call individual tools directly to work with files, commands and web search.',
         presetMinimalName: 'Minimal mode',
         presetMinimalDescription: 'Use terminal commands and image reading with context compaction to test basic capabilities.',
         presetCordisName: 'Creator mode',
@@ -337,6 +356,7 @@ window.__ModuleLoader__.load({
         automaticGroup: 'Detected from registrations',
         noGlobalTools: 'This role has no manageable tools.',
         groupTools: '{count} tools',
+        groupToolsOne: '{count} tool',
         groupPartial: 'partly visible',
         expand: 'Expand',
         collapse: 'Collapse',
@@ -347,7 +367,7 @@ window.__ModuleLoader__.load({
         ungroupedEmpty: 'No ungrouped tool.',
         globalTitle: 'Global',
         discoveryTitle: 'Group by providing plugin',
-        discoveryHint: 'Keep DSH core tools together. Group extensions by plugin and MCP tools by server, including preset clients.',
+        discoveryHint: 'Group DSH core tools together, extensions by plugin and MCP tools by server. When off, custom groups manage only global tools available to this role.',
         unlistedLabel: 'Roles without their own entry',
         unlistedOpen: 'Unrestricted',
         unlistedClosed: 'No managed tools',
@@ -434,13 +454,18 @@ window.__ModuleLoader__.load({
         clearFilters: '清除筛选',
         noMatches: '没有符合筛选条件的工具。',
         matchCount: '匹配 {count} 个工具',
+        matchCountOne: '匹配 {count} 个工具',
         toolCount: '共 {count} 个工具',
+        toolCountOne: '共 {count} 个工具',
         filterHint: '整组开关作用于全组',
         expandAll: '全部展开',
         collapseAll: '全部收起',
         statVisible: '可见工具',
+        statVisibleOne: '可见工具',
         statHidden: '隐藏工具',
+        statHiddenOne: '隐藏工具',
         statGroups: '工具分组',
+        statGroupsOne: '工具分组',
         advanced: '高级设置',
         draftKept: '返回会话后草稿仍会保留。',
         loading: '加载中…',
@@ -452,6 +477,8 @@ window.__ModuleLoader__.load({
         roleMeta: '{mode} · 可见 {visible}/{managed}',
         roleUnconfigured: '未配置',
         roleDefault: '默认',
+        roleHidden: '未列出',
+        roleHiddenHint: '新建会话时的选择器隐藏了此预设，仍可编辑它的工具规则。',
         roleBroken: '激活失败',
         roleReset: '恢复全局默认',
         roleResetHint: '删除本角色条目，重新继承全局默认。',
@@ -463,6 +490,10 @@ window.__ModuleLoader__.load({
         presetChatDescription: '接近 DeepSeek 网页端的对话体验：按需联网搜索、阅读链接后作答。不读写文件，也不运行命令。',
         presetPtcName: 'PTC 模式',
         presetPtcDescription: '包含标准模式的所有能力，更适合批量调用工具，并对结果进行筛选、整理、去重、统计或汇总的任务。',
+        presetAgentName: '智能体模式',
+        presetAgentDescription: '通过 run_code 调用工具，处理代码、文档和数据。',
+        presetLegacyName: '传统模式',
+        presetLegacyDescription: '直接调用各项工具，处理文件、执行命令和搜索网页。',
         presetMinimalName: '极简模式',
         presetMinimalDescription: 'Agent 使用终端和图片读取工具，并支持上下文压缩，适合测试和对比其基础表现。',
         presetCordisName: '创造模式',
@@ -493,6 +524,7 @@ window.__ModuleLoader__.load({
         automaticGroup: '根据注册来源自动识别',
         noGlobalTools: '此角色暂无可管理的工具。',
         groupTools: '{count} 个工具',
+        groupToolsOne: '{count} 个工具',
         groupPartial: '部分可见',
         expand: '展开',
         collapse: '收起',
@@ -503,7 +535,7 @@ window.__ModuleLoader__.load({
         ungroupedEmpty: '没有未归组的工具。',
         globalTitle: '全局',
         discoveryTitle: '按提供插件自动分组',
-        discoveryHint: '合并 DSH 基础工具，按插件区分扩展，全局和预设内的 MCP 工具按服务器分组。',
+        discoveryHint: '合并 DSH 基础工具，按插件区分扩展，按服务器区分 MCP 工具。关闭后，自定义组仅管理当前角色可用的全局工具。',
         unlistedLabel: '没有单独配置的角色',
         unlistedOpen: '不限制',
         unlistedClosed: '看不到受管工具',
@@ -619,23 +651,32 @@ window.__ModuleLoader__.load({
       ['minimal', 'presetMinimal'], ['cordis', 'presetCordis'],
     ]);
 
-    function roleDisplayText(role) {
-      const prefix = role.name === undefined ? BUILT_IN_PRESET_COPY.get(role.id) : undefined;
-      const translatePreset = (key) => {
-        try {
-          const value = presetTranslateFn?.(key);
-          if (typeof value === 'string' && value !== '' && value !== key) return value;
-        } catch { /* A custom profile may omit the official preset UI dictionaries. */ }
-        return t(key);
-      };
+    function presetText(key) {
+      try {
+        const value = presetTranslateFn?.(key);
+        if (typeof value === 'string' && value !== '' && value !== key) return value;
+      } catch { /* A custom profile may omit the official preset UI dictionaries. */ }
+    }
+
+    function roleDisplayText(role, agentMode) {
+      // 0.4.1 keeps ptc and standard as policy ids. A declared cordis is
+      // now user-defined, and standard still uses the Host's original keys.
+      let prefix = role.name === undefined ? BUILT_IN_PRESET_COPY.get(role.id) : undefined;
+      if (agentMode && prefix === 'presetPtc') prefix = 'presetAgent';
+      if (agentMode && prefix === 'presetCordis') prefix = undefined;
+      const fallback = agentMode && prefix === 'presetStandard' ? 'presetLegacy' : prefix;
       return {
-        displayName: prefix === undefined ? asText(role.name) || role.id : translatePreset(prefix + 'Name'),
-        displayDescription: prefix === undefined ? asText(role.description) : translatePreset(prefix + 'Description'),
+        displayName: prefix === undefined ? asText(role.name) || role.id : presetText(prefix + 'Name') ?? t(fallback + 'Name'),
+        displayDescription: prefix === undefined ? asText(role.description) : presetText(prefix + 'Description') ?? t(fallback + 'Description'),
       };
     }
 
     function t(key) {
       return translateFn(key);
+    }
+
+    function countText(key, count) {
+      return fill(t(count === 1 ? key + 'One' : key), { count: String(count) });
     }
 
     function fill(template, values) {
@@ -1425,7 +1466,10 @@ window.__ModuleLoader__.load({
             const groups = { ...role.groups };
             delete groups[id];
             const tools = { ...role.tools };
-            for (const name of detachedTools) delete tools[name];
+            // A global name can be absent or owned by a preset in another
+            // role. Removing this group must not delete that role's override.
+            const owner = catalogs.roles.get(roleId)?.index.owner;
+            for (const name of detachedTools) if (owner?.get(name) === id) delete tools[name];
             roles[roleId] = { ...role, groups, tools };
           }
           return { ...current, sources, roles };
@@ -1500,8 +1544,8 @@ window.__ModuleLoader__.load({
         const valid = rows => (Array.isArray(rows) ? rows : []).filter(tool =>
           typeof tool?.name === 'string' && tool.name && tool.name !== 'run_code');
         const servers = (inventory.mcpServers ?? []).map(item => item?.name);
-        const make = (rows, roleServers = servers) => {
-          const catalog = valid(rows);
+        const make = (rows, roleServers = servers, globalNames) => {
+          const catalog = catalogForPolicy(draft, valid(rows), globalNames);
           const index = buildToolIndex(draft, catalog.map(tool => tool.name), catalog, roleServers);
           // Preview deferred switches without pretending their names are
           // already registered, or changing the server's prompt decision.
@@ -1530,8 +1574,9 @@ window.__ModuleLoader__.load({
           if (typeof role?.id !== 'string' || !role.id) continue;
           const roleServers = draft.discovery && role.completePrompt ? []
             : draft.discovery && role.scopedServers?.length ? [...servers, ...role.scopedServers] : servers;
-          const rows = draft.discovery && Object.hasOwn(inventory.roleTools ?? {}, role.id) ? inventory.roleTools[role.id] : null;
-          roles.set(role.id, rows ? make(rows, roleServers) : (roleServers === servers ? global : make(inventory.globalTools ?? inventory.tools, roleServers)));
+          const rows = Object.hasOwn(inventory.roleTools ?? {}, role.id) ? inventory.roleTools[role.id] : null;
+          roles.set(role.id, rows ? make(rows, roleServers, global.index.providers)
+            : (roleServers === servers ? global : make(inventory.globalTools ?? inventory.tools, roleServers)));
         }
         return { global, roles };
       }, [inventory, draft?.discovery, draft?.sources]);
@@ -1592,9 +1637,11 @@ window.__ModuleLoader__.load({
         : inventory?.readonlyReason === 'missing_entry' ? t('missingEntry') : t('readonlyHint');
       const locked = busy !== '' || !editable;
       const problems = policies?.problems ?? '';
-      const roles = (inventory !== null && Array.isArray(inventory.roles) ? inventory.roles : []).filter(
+      const roster = (inventory !== null && Array.isArray(inventory.roles) ? inventory.roles : []).filter(
         (role) => isObject(role) && typeof role.id === 'string' && role.id !== '',
-      ).map((role) => ({ ...role, ...roleDisplayText(role) }));
+      );
+      const agentMode = inventory?.agentMode === true || !!presetText('presetAgentName') || roster.some(role => role.legacy);
+      const roles = roster.map((role) => ({ ...role, ...roleDisplayText(role, agentMode) }));
       const diagnostics = inventory !== null && Array.isArray(inventory.diagnostics) ? inventory.diagnostics : [];
       const activeRole = selectedRole !== '' ? roles.find((role) => role.id === selectedRole) || null : null;
       const activeView = activeRole !== null && view !== null ? view.roles[activeRole.id] || null : null;
@@ -1892,6 +1939,7 @@ window.__ModuleLoader__.load({
             { className: 'tx-roleHead' },
             h('span', { className: 'tx-roleName', title: roleName }, roleName),
             role.isDefault === true ? h('span', { className: 'tx-tag' }, t('roleDefault')) : null,
+            role.hiddenFromPicker ? h('span', { className: 'tx-tag', title: t('roleHiddenHint') }, t('roleHidden')) : null,
             role.broken ? h('span', { className: 'tx-tag tx-tagDanger', title: role.broken }, t('roleBroken')) : null,
           ),
           h('code', { className: 'tx-roleId', title: role.id }, role.id),
@@ -2026,7 +2074,7 @@ window.__ModuleLoader__.load({
                   detail ? h('span', { className: 'tx-groupSource', title: detail }, detail) : null,
                   detail ? h('span', { className: 'tx-dot' }, '·') : null,
                   !group.serverOnly
-                    ? h('span', { className: 'tx-groupCount' }, fill(t('groupTools'), { count: String(group.switches.length) }))
+                    ? h('span', { className: 'tx-groupCount' }, countText('groupTools', group.switches.length))
                     : null,
                   group.serverOnly ? h('span', { className: 'tx-sectionMeta' }, t('mcpPromptOnly')) : null,
                 ),
@@ -2246,13 +2294,13 @@ window.__ModuleLoader__.load({
               h('div', { className: 'tx-stats' },
                 h('div', { className: 'tx-stat', 'data-tone': 'visible' },
                   h('span', { className: 'tx-statValue' }, String(activeView.visibleList.length)),
-                  h('span', { className: 'tx-statLabel' }, t('statVisible'))),
+                  h('span', { className: 'tx-statLabel' }, countText('statVisible', activeView.visibleList.length))),
                 h('div', { className: 'tx-stat', 'data-tone': 'hidden' },
                   h('span', { className: 'tx-statValue' }, String(activeView.hiddenList.length)),
-                  h('span', { className: 'tx-statLabel' }, t('statHidden'))),
+                  h('span', { className: 'tx-statLabel' }, countText('statHidden', activeView.hiddenList.length))),
                 h('div', { className: 'tx-stat' },
                   h('span', { className: 'tx-statValue' }, String(activeGroups.length)),
-                  h('span', { className: 'tx-statLabel' }, t('statGroups'))),
+                  h('span', { className: 'tx-statLabel' }, countText('statGroups', activeGroups.length))),
                 h('span', { className: 'tx-meter', 'aria-hidden': true },
                   h('span', { style: { width: 100 * activeView.visible.size / Math.max(1, view.index.managed.length) + '%' } })),
               ),
@@ -2309,7 +2357,7 @@ window.__ModuleLoader__.load({
                   h('div', { className: 'tx-subHead' }, t('groupsTitle')),
                   h('div', { className: 'tx-matchSummary' },
                     h('span', { className: 'tx-sectionMeta', role: 'status' },
-                      fill(t(filterActive ? 'matchCount' : 'toolCount'), { count: String(matchingCount) })),
+                      filterActive ? countText('matchCount', matchingCount) : countText('toolCount', matchingCount)),
                     filterActive && matchingCount > 0
                       ? h('details', {
                           className: 'tx-filterHelp',
@@ -2542,7 +2590,7 @@ window.__ModuleLoader__.load({
                     h(
                       'span',
                       { className: 'tx-manageFoot' },
-                      h('span', { className: 'tx-sectionMeta' }, fill(t('groupTools'), { count: String(info === undefined ? 0 : info.tools.length) })),
+                      h('span', { className: 'tx-sectionMeta' }, countText('groupTools', info?.tools.length ?? 0)),
                       h(
                         'button',
                         { type: 'button', className: 'tx-btn tx-btnSm', disabled: locked, onClick: () => setRenameForm({ id, value: id }) },

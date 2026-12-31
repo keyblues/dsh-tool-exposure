@@ -790,6 +790,16 @@ check('automatic: one official group, distinct actual plugins, and an honest unk
   if (!texts().some((text) => text.includes('可见 5/5'))) throw new Error('reviewer count wrong');
   if (!texts().some((text) => text.includes('可见 1/1'))) throw new Error('other role count wrong');
 });
+document.documentElement.lang = 'en';
+renderOnce();
+check('automatic: English counts retain plurals for zero and multiple tools', () => {
+  const labels = texts();
+  for (const value of ['5 tools', '2 tools', 'Visible tools', 'Hidden tools', 'Tool groups']) {
+    if (!labels.includes(value)) throw new Error('missing plural: ' + value);
+  }
+});
+document.documentElement.lang = 'zh-CN';
+renderOnce();
 for (let i = 0; i < 2; i += 1) {
   click(namedSwitch('DSH 基础工具 ·'));
   renderOnce();
@@ -908,6 +918,76 @@ check('scope preview: disabling discovery removes inherited tools before saving'
   if (currentSaveButton().props.disabled !== true) throw new Error('round trip should return to clean state');
 });
 
+const desktopProvider = { plugin: '@deepseek-ai/dsh-cua-bundle', official: true };
+const programTool = { name: 'cua_run_code', provider: desktopProvider };
+const rawTool = { name: 'cua', provider: desktopProvider };
+for (const compact of [false, true]) {
+  const inventory = await Host.buildInventory({
+    tools: {
+      toolCatalog: () => [programTool],
+      presetToolCatalog: (_presets, id) => ({ standard: [programTool], ptc: [rawTool], chat: [] })[id],
+    },
+    get(name) {
+      if (name === 'agentPresets') return { list: () => ['standard', 'ptc', 'chat'].map((id, order) => ({ id, order })) };
+      if (name === 'configEditor') return { edit() {}, entries: () => [{ options: { id: Host.ROW_ID } }] };
+    },
+  }, Host.normalizeConfig({
+    discovery: false, sources: { desktop: { label: '桌面', match: ['cua*'] } },
+    roles: {
+      standard: { groups: { desktop: 'off' } },
+      ptc: { tools: { cua_run_code: 'off' } },
+      absent: { tools: { cua_run_code: 'off' } },
+    },
+  }), { compact });
+  await mountInventory(JSON.parse(JSON.stringify(inventory)));
+  document.documentElement.lang = 'en';
+  renderOnce();
+  check('manual scope: one English tool uses singular counts before and after filtering, compact=' + compact, () => {
+    const labels = () => nodesBy(node => hasClass(node, 'tx-statLabel')).map(node => node.children.join('')).join('/');
+    const search = () => nodesBy(node => node.type === 'input' && node.props.placeholder === 'Search tools, plugins or descriptions')[0];
+    if (labels() !== 'Visible tools/Hidden tool/Tool group' || texts().filter(text => text === '1 tool').length < 2) {
+      throw new Error('wrong single-tool counts: ' + labels());
+    }
+    search().props.onChange({ target: { value: 'cua_run_code' } });
+    renderOnce();
+    if (!texts().includes('1 matching tool')) throw new Error('wrong single match count');
+    search().props.onChange({ target: { value: '' } });
+    click(namedSwitch('桌面 ·'));
+    renderOnce();
+    if (labels() !== 'Visible tool/Hidden tools/Tool group') throw new Error('wrong visible count: ' + labels());
+    click(namedSwitch('桌面 ·'));
+  });
+  document.documentElement.lang = 'zh-CN';
+  renderOnce();
+  check('manual scope: no phantom fallback after role and draft changes, compact=' + compact, () => {
+    if (!texts().includes('共 1 个工具') || !texts().includes('1 个工具')) throw new Error('wrong localized counts');
+    if (namedSwitch('桌面 ·')?.props['aria-checked'] !== false) throw new Error('actual program missing');
+    for (const i of [1, 2]) {
+      click(nodesBy(node => hasClass(node, 'tx-roleCard'))[i]);
+      renderOnce();
+      if (groupNames().length || texts().includes('cua_run_code')) throw new Error('unbound default leaked into a role');
+      click(namedSwitch('按提供插件自动分组'));
+      renderOnce();
+      if (groupNames().length !== (i === 1 ? 1 : 0)) throw new Error('wrong scoped catalog in automatic draft');
+      click(namedSwitch('按提供插件自动分组'));
+      renderOnce();
+      if (groupNames().length || !currentSaveButton().props.disabled) throw new Error('manual round trip changed the policy');
+    }
+    click(nodesBy(node => hasClass(node, 'tx-disclosure') && node.children.includes('管理工具组'))[0]);
+    renderOnce();
+    click(nodesBy(node => node.props['aria-label'] === '删除工具组 桌面')[0]);
+    renderOnce();
+  });
+  click(currentSaveButton());
+  await settle();
+  check('manual scope: removing a group preserves unrelated tool rules, compact=' + compact, () => {
+    const { roles } = lastSavedDraft();
+    if (roles.ptc?.tools.cua_run_code !== 'off' || roles.absent?.tools.cua_run_code !== 'off') {
+      throw new Error('removed an override outside the manual group');
+    }
+  });
+}
+
 /* -------------------- preset display copy and stable ids -------------------- */
 
 const displayRoster = [
@@ -993,7 +1073,60 @@ check('preset display: language changes localize built-ins while custom metadata
     throw new Error('automatic group names did not follow the locale change');
   }
 });
+const modesInventory = { ...displayInventory, roles: displayInventory.roles.map(role => ({
+  ...role, legacy: role.id === 'standard', hiddenFromPicker: ['standard', 'minimal'].includes(role.id),
+})) };
+await mountInventory(modesInventory);
+check('session modes: missing host dictionaries use modern labels while keeping custom cordis distinct', () => {
+  const list = texts();
+  if (!list.includes('Agent Mode') || !list.includes('Legacy mode') || list.includes('Creator mode')) {
+    throw new Error('wrong session mode labels');
+  }
+  if (list.filter(text => text === 'Not listed').length !== 2) throw new Error('missing picker status');
+});
+// The 0.4.1 picker omits both legacyIds and legacyEnabled when the last
+// legacy preset is replaced. Neither the selected default nor locale is a version signal.
+const customModes = await Host.buildInventory({
+  tools: { toolCatalog: () => [], presetToolCatalog: async () => [] },
+  get(name) {
+    if (name === 'agentPresets') return {
+      config: { legacyEnabled: { get: () => false } },
+      list: () => [{ id: 'standard' }, { id: 'ptc' }, { id: 'cordis', description: '团队创作说明' }],
+      remoteExportList: () => ({ presets: [{ id: 'standard', isDefault: true }] }),
+    };
+  },
+}, Host.normalizeConfig({}), { compact: true });
+ctx.locale.register('settings.agentPreset', {});
+await mountInventory(JSON.parse(JSON.stringify(customModes)));
+for (const [lang, agent, legacy] of [['en', 'Agent Mode', 'Legacy mode'], ['zh-CN', '智能体模式', '传统模式']]) {
+  document.documentElement.lang = lang;
+  renderOnce();
+  check('session modes: custom roster without legacy rows or preset dictionary in ' + lang, () => {
+    const labels = nodesBy(node => hasClass(node, 'tx-roleName')).map(node => node.children.join(''));
+    for (const label of [agent, legacy, 'cordis']) {
+      if (!labels.includes(label)) throw new Error('missing custom roster label: ' + label);
+    }
+    if (!texts().includes('团队创作说明')) throw new Error('custom cordis description was replaced');
+  });
+}
+await mountInventory(modesInventory);
 document.documentElement.lang = 'zh-CN';
+ctx.locale.register('settings.agentPreset', { zh: {
+  presetAgentName: '宿主智能体模式', presetAgentDescription: '宿主智能体说明',
+  presetStandardName: '传统模式', presetPtcName: '旧版 PTC 模式',
+} });
+renderOnce();
+check('session modes: new locale keys replace the PTC label without changing ids or saved rules', () => {
+  const list = texts();
+  for (const label of ['宿主智能体模式', '宿主智能体说明', '传统模式', 'ptc', 'standard', '未列出']) {
+    if (!list.includes(label)) throw new Error('missing label: ' + label);
+  }
+  if (list.includes('旧版 PTC 模式') || currentSaveButton().props.disabled !== true) throw new Error('stale name or dirty draft');
+  roleSearchInput().props.onChange({ target: { value: '智能体' } });
+  renderOnce();
+  if (nodesBy(node => hasClass(node, 'tx-roleCard')).length !== 1 || !texts().includes('ptc')) throw new Error('new mode name is not searchable');
+});
+ctx.locale.register('settings.agentPreset', {});
 
 const restrictedInventory = await Host.buildInventory({
   tools: {

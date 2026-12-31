@@ -907,6 +907,27 @@ check('buildInventory: preserve missing preset metadata for Client localization'
   eq(wire.id, 'b', 'stable preset identity is unchanged');
 });
 
+const sessionModes = {
+  list: async () => [{ id: 'ptc', order: 1 }, { id: 'standard', order: 2 }, { id: 'minimal', order: 3 }],
+  remoteExportList: async () => ({
+    presets: [{ id: 'ptc', isDefault: true }], legacyIds: ['standard', 'cordis'], legacyEnabled: false,
+    unavailable: { standard: { id: 'standard' }, minimal: { id: 'minimal' }, cordis: { id: 'standard' } },
+  }),
+};
+const modesInventory = await T.buildInventory({
+  tools: fakeHostTools(),
+  get: name => name === 'agentPresets' ? sessionModes : undefined,
+}, T.normalizeConfig({ roles: { cordis: { mode: 'allow' }, standard: { mode: 'open' } } }));
+check('buildInventory: keep hidden presets editable without copying a retired alias onto its replacement', () => {
+  const { roles, orphanRoles } = modesInventory;
+  eq(roles.map(role => role.id), ['ptc', 'standard', 'minimal'], 'declared presets only');
+  eq(roles.filter(role => role.isDefault).map(role => role.id), ['ptc'], 'agent mode is the default');
+  eq(roles.filter(role => role.legacy).map(role => role.id), ['standard'], 'legacy mode id');
+  eq(roles.filter(role => role.hiddenFromPicker).map(role => role.id), ['standard', 'minimal'], 'picker omissions');
+  eq(roles[1].mode, 'open', 'standard keeps its own rule');
+  eq(orphanRoles.cordis.mode, 'allow', 'creator rule stays available for a future declaration');
+});
+
 const cuaBundle = '@deepseek-ai/dsh-cua-bundle';
 const cuaService = '@deepseek-ai/dsh-cua';
 async function cuaInventory(metaOf) {
@@ -989,6 +1010,43 @@ check('buildInventory: full role catalogs remain available when saved discovery 
   eq(manualCatalogInventory.roleTools.a.map((tool) => tool.name), ['read'], 'full role catalog for draft preview');
   eq(manualCatalogInventory.globalTools, [], 'separate global scope');
   eq(manualCatalogInventory.roles[0].managed, 0, 'saved manual policy stays global-only');
+});
+
+const manualRules = T.normalizeConfig({
+  discovery: false, sources: { desktop: { match: ['cua*'] }, common: { match: ['read'] } },
+  roles: { standard: { groups: { desktop: 'off' } }, ptc: { groups: { desktop: 'off' } } },
+});
+const sharedRead = { name: 'read' };
+const sharedProgram = { name: 'cua_run_code', provider: { plugin: cuaBundle, official: true } };
+const manualCtx = {
+  tools: {
+    toolCatalog: () => [sharedProgram, sharedRead],
+    inspectPreset: async (_presets, id) => ({
+      catalog: id === 'chat' ? [] : [id === 'ptc' ? { ...sharedProgram, name: 'cua' } : sharedProgram, sharedRead],
+      rootRestricted: id === 'chat',
+    }),
+  },
+  get: name => name === 'agentPresets' ? { list: () => ['standard', 'ptc', 'chat'].map(id => ({ id })) } : undefined,
+};
+const manualFull = await T.buildInventory(manualCtx, manualRules);
+const manualRefs = await T.buildInventory(manualCtx, manualRules, { compact: true });
+const manualResults = await Promise.all(['standard', 'ptc', 'chat', null].map(id => T.buildEffective(manualCtx, manualRules, id)));
+const fallbackCtx = { ...manualCtx, tools: { toolCatalog: () => [{ ...sharedProgram, unboundOnly: true }, sharedRead] } };
+const fallbackInventory = await T.buildInventory(fallbackCtx, manualRules);
+const fallbackEffective = await T.buildEffective(fallbackCtx, manualRules, 'standard');
+check('manual groups: count only global tools actually offered to the selected role', () => {
+  for (const inventory of [manualFull, manualRefs]) {
+    eq(inventory.roles.map(role => [role.id, role.visible, role.hidden]), [
+      ['chat', 0, 0], ['ptc', 1, 0], ['standard', 1, 1],
+    ], 'per-role counts');
+    eq(inventory.roleTools.chat, [], 'root can remove all global tools');
+    eq(inventory.roleTools.ptc[0].source, null, 'scoped tool has no manual owner');
+  }
+  eq(manualResults.map(row => [row.visible, row.hidden]), [
+    [['read'], ['cua_run_code']], [['read'], []], [[], []], [['cua_run_code', 'read'], []],
+  ], 'effective and unbound views');
+  eq(fallbackInventory.roleTools.standard.map(tool => tool.name), ['read'], 'a missing inspector cannot confirm a preset CUA entry');
+  eq(fallbackEffective.hidden, [], 'a missing inspector cannot assign the unbound fallback');
 });
 
 /* ----------------------- route handler integration --------------------- */
@@ -1606,6 +1664,8 @@ check('session search and CUA guidance follow the captured native or PTC step', 
   const other = { name: 'project', text: 'For session_search see our guide.' };
   const assembly = { sections: [search, cua, other] };
   const view = makeView();
+  const binding = { name: 'cua' };
+  view.cuaTool = { name: binding.name, definition: binding };
   ok(T.filterMcpPresentation(assembly, view) === assembly, 'unrestricted guidance keeps the original bytes');
   const captured = root => ({
     toolStep: {
@@ -1615,13 +1675,21 @@ check('session search and CUA guidance follow the captured native or PTC step', 
   });
   const native = T.filterMcpPresentation(assembly, view, captured({}));
   eq(native.sections, [other], 'native run_code does not imply PTC bindings');
-  const ptc = captured({ bindings: () => [{ name: 'session_event_read' }, { name: 'cua' }] });
+  const ptc = captured({ bindings: () => [{ name: 'session_event_read' }, binding] });
   const partial = T.filterMcpPresentation(assembly, view, ptc);
   eq(partial.sections.slice(1), [cua, other], 'PTC binding keeps its guidance');
   ok(partial.sections[0].text.includes('session_event_read'), 'admitted history tool mentioned');
   ok(!/session_search|session_trace/.test(partial.sections[0].text), 'unavailable history tools omitted');
   const restricted = makeView({ hidden: ['session_event_read'] });
+  restricted.cuaTool = view.cuaTool;
   eq(T.filterMcpPresentation(assembly, restricted, ptc).sections, [cua, other], 'a binding cannot widen a role rule');
+  const collision = captured({ bindings: () => [{ name: 'cua' }] });
+  eq(T.filterMcpPresentation(assembly, view, collision).sections, [other], 'a different binding cannot stand in for CUA');
+  const wrapped = { toolStep: { declarations: [{ name: 'cua', origin: binding }] } };
+  eq(T.filterMcpPresentation(assembly, view, wrapped).sections, [cua, other], 'a host-derived CUA entry keeps guidance');
+  const ordinary = { toolStep: { declarations: [{ name: 'cua' }, { name: 'cua_run_code' }] } };
+  eq(T.filterMcpPresentation(assembly, view, ordinary).sections, [other], 'matching names do not prove native ownership');
+  eq(T.filterMcpPresentation(assembly, makeView(), ptc).sections.slice(1), [other], 'no official provider in this scope');
   const restored = T.filterMcpPresentation({ sections: [other] }, view, undefined, undefined, true, assembly.sections);
   eq(restored.sections.filter(s => s.retire).map(s => s.name), [search.name, cua.name], 'retire detached guidance only');
 });

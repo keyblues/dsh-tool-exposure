@@ -59,10 +59,14 @@ function dictKeys(source, lang) {
 }
 
 const usedKeys = new Set([...clientSource.matchAll(/\bt\('([^']+)'\)/g)].map((match) => match[1]));
+for (const [, key] of clientSource.matchAll(/\bcountText\('([^']+)',/g)) {
+  usedKeys.add(key);
+  usedKeys.add(key + 'One');
+}
 const enKeys = dictKeys(clientSource, 'en');
 const zhKeys = dictKeys(clientSource, 'zh');
 
-check('locale: every t() key exists in en and zh', () => {
+check('locale: all literal translations and count forms exist in en and zh', () => {
   const missingEn = [...usedKeys].filter((key) => !enKeys.has(key));
   const missingZh = [...usedKeys].filter((key) => !zhKeys.has(key));
   ok(missingEn.length === 0, `missing en: ${missingEn.join(', ')}`);

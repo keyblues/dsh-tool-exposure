@@ -52,9 +52,64 @@ const { default: Registry } = await import('../registry.js');
 const Host = await import('./host-api.mjs');
 const { apply: applyExposure } = await import('../index.js');
 
+// Cordis renamed plugin() to use() in DSH 0.4.1. Older strict contexts
+// throw on a property read for an undeclared service.
+function usePlugin(ctx, plugin, config) {
+  return 'use' in ctx ? ctx.use(plugin, config) : ctx.plugin(plugin, config);
+}
+
+// Keep one provider live while the isolated provider drains. A lookup on the
+// root context would miss the outgoing owner and race its consumer's cleanup.
+async function testRegistryHandoff() {
+  const parent = new Context();
+  parent.provide('systemPrompt', { tools() { return () => {}; } });
+  const other = usePlugin(parent, ToolsService);
+  await other.await();
+  const unaffected = parent.get('tools')[Symbol.for('cordis.original')];
+  const ctx = parent.isolate('tools');
+  const original = usePlugin(ctx, ToolsService);
+  await original.await();
+  const { promise: paused, resolve: resume } = Promise.withResolvers();
+  let unloading = false;
+  const consumer = usePlugin(ctx, {
+    inject: ['tools'],
+    apply(owner) {
+      owner.effect(() => async () => {
+        unloading = true;
+        await paused;
+      });
+    },
+  });
+  await consumer.await();
+  const disposal = original.dispose();
+  let replacement;
+  try {
+    await new Promise(setImmediate);
+    assert.ok(unloading, 'the dependent keeps the outgoing service reserved');
+    assert.equal(ctx.get('tools'), undefined, 'the outgoing service is no longer visible');
+    replacement = usePlugin(ctx, Registry);
+    await new Promise(setImmediate);
+    assert.equal(ctx.get('tools'), undefined, 'registration waits for dependent cleanup');
+    resume();
+    await disposal;
+    await replacement.await();
+    assert.equal(typeof ctx.get('tools')?.toolCatalog, 'function');
+    assert.ok(parent.get('tools')[Symbol.for('cordis.original')] === unaffected,
+      'the other isolation realm keeps its own provider');
+  } finally {
+    resume();
+    await disposal;
+    await consumer.dispose();
+    await replacement?.dispose();
+    await other.dispose();
+  }
+}
+await testRegistryHandoff();
+console.log('PASS registry: hot enable waits for the outgoing tools service in its isolation realm');
+
 const root = new Context();
 root.provide('systemPrompt', { tools() { return () => {}; } });
-const registryFiber = root.plugin(Registry);
+const registryFiber = usePlugin(root, Registry);
 for (let attempt = 0; attempt < 30 && !root.get('tools'); attempt += 1) await new Promise(setImmediate);
 const tools = root.get('tools');
 if (pipeline) tools.setRoot(new pipeline.NativeToolRegistry());
@@ -63,8 +118,8 @@ assert.equal(typeof tools.getRegistration, typeof ToolsService.prototype.getRegi
   'only expose the public registration lookup on hosts that provide it');
 console.log('PASS registry: starts as the official ToolsService with source tracking');
 let ownerContext;
-const ownerFiber = root.plugin({ inject: ['tools'], apply(ctx) { ownerContext = ctx; } });
-await ownerFiber.inertia;
+const ownerFiber = usePlugin(root, { inject: ['tools'], apply(ctx) { ownerContext = ctx; } });
+await ownerFiber.await();
 assert.ok(ownerContext, 'test scope owner activated with tools injection');
 
 function definition(name) {
@@ -218,10 +273,10 @@ try {
     }
   }
 
-  let lifecycle = root.plugin(lifecyclePlugin, savedRules);
+  let lifecycle = usePlugin(root, lifecyclePlugin, savedRules);
   const executable = (name, agent) => pipeline ? tools.get(name, agent) : tools.executable(name, agent);
   try {
-    await lifecycle.inertia;
+    await lifecycle.await();
     if (pipeline) {
       const { PtcToolRegistry } = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-tool-registry-ptc')).href);
       const computerUse = { providerName: 'dsh-cua' };
@@ -233,7 +288,8 @@ try {
       assert.ok((await Host.buildEffective(root, policyConfig, 'reviewer')).hidden.includes('cua_run_code'));
       const { agent: chat } = openAgent(presetA.key);
       const program = new PtcToolRegistry(chat.ctx, { name: 'cua_run_code', runtime: { language: 'typescript' } });
-      const removeProgram = chat.ctx.tools.include(program);
+      const loop = chat.ctx.extend({ [entryKey]: { options: { name: '@deepseek-ai/dsh-agent-loop' } } });
+      const removeProgram = loop.tools.include(program);
       const local = register(chat.ctx, 'dsh-agent-local', 'keep_local');
       try {
         const hideCua = Host.normalizeConfig({ roles: {
@@ -265,6 +321,16 @@ try {
       } finally {
         await removeProgram();
         await local.dispose();
+      }
+      const { agent: ordinaryAgent } = openAgent(presetA.key);
+      const ordinaryLocal = register(ordinaryAgent.ctx, 'fixture-ordinary', 'cua');
+      try {
+        Host.applyAgentPolicy(root, ordinaryAgent, manual, { force: true });
+        checkCuaVisibility(ordinaryAgent, true, 'a local third-party cua does not supply a runtime skill');
+        assert.ok(tools.get('cua', ordinaryAgent));
+      } finally {
+        liveAgents.splice(liveAgents.indexOf(ordinaryAgent), 1);
+        await ordinaryLocal.dispose();
       }
       const cuaHiddenPreset = newScope();
       const cuaOpenPreset = newScope();
@@ -476,6 +542,126 @@ try {
         presetIds.delete(chatScope.key);
         await unsetChatRoot();
       }
+
+      // Mirror the 0.4.1 provider without requiring a Windows or macOS
+      // desktop. Only unbound agents get the global AgentToolRegistry entry.
+      if (pipeline.AgentToolRegistry) {
+        const group = '@plugin/@deepseek-ai/dsh-cua-bundle';
+        const module = '@deepseek-ai/dsh-tool-cua';
+        const defaults = new pipeline.AgentToolRegistry();
+        // DSH publishes the very same program via the unbound registry and
+        // enabled native presets. A different role may offer only raw cua.
+        const owner = presetB.ctx.extend({ [entryKey]: { options: { name: module } } });
+        const program = new PtcToolRegistry(owner, { name: 'cua_run_code', runtime: { language: 'typescript' } });
+        const fallback = program.get('cua_run_code');
+        const removeDefault = defaults.include(program);
+        const platform = root.extend({ [entryKey]: { options: { name: '@deepseek-ai/dsh-cua-windows' } } });
+        const detach = platform.tools.include(defaults);
+        const removeService = root.provide('cuaTools', {});
+        computerUse.providerName = 'dsh-cua';
+        const rules = Host.normalizeConfig({ roles: {
+          reviewer: { mode: 'allow', groups: { [group]: 'on' } },
+          other: { groups: { [group]: 'off' } },
+        } });
+        const { agent: viewer } = openAgent();
+        const names = rows => rows.filter(tool => tool.source === group).map(tool => tool.name);
+        const raw = register(presetA.ctx, module, 'cua');
+        const removeProgram = owner.tools.include(program);
+        const manualOff = Host.normalizeConfig({
+          discovery: false, sources: { desktop: { match: ['cua*'] } },
+          roles: { reviewer: { groups: { desktop: 'off' } }, other: { groups: { desktop: 'off' } } },
+        });
+        try {
+          defaults.set(viewer, [fallback.name]);
+          Host.applyAgentPolicy(root, viewer, rules, { force: true });
+          assert.equal(tools.get(fallback.name, viewer), fallback);
+          const inventory = await Host.buildInventory(root, rules);
+          assert.deepEqual(names(inventory.globalTools), ['cua_run_code']);
+          assert.deepEqual(names(inventory.roleTools.reviewer), ['cua']);
+          assert.deepEqual(names(inventory.roleTools.other), ['cua_run_code']);
+          assert.deepEqual((await Host.buildEffective(root, rules, 'other')).hidden, ['cua_run_code']);
+          for (const compact of [false, true]) {
+            const catalog = await Host.buildInventory(root, manualOff, { compact });
+            assert.deepEqual(catalog.roles.map(role => [role.id, role.managed, role.hidden]).sort(), [
+              ['other', 1, 1], ['reviewer', 0, 0],
+            ]);
+            assert.ok(!JSON.stringify(catalog).includes('"definition"'), 'live definitions stay off the wire');
+          }
+          assert.deepEqual((await Host.buildEffective(root, manualOff, null)).visible, ['cua_run_code']);
+          assert.deepEqual((await Host.buildEffective(root, manualOff, 'other')).hidden, ['cua_run_code']);
+          assert.deepEqual((await Host.buildEffective(root, manualOff, 'reviewer')).hidden, []);
+          Host.applyAgentPolicy(root, viewer, manualOff, { force: true });
+          assert.ok(tools.get(fallback.name, viewer));
+          defaults.set(viewer, []);
+          const link = bindScopeParent(viewer, presetA.key);
+          assert.ok(tools.get('cua', viewer), 'manual custom groups leave the preset-only raw tool alone');
+          assert.equal(Host.readAgentState(viewer, Host.POLICY_VIEW).hidden.size, 0);
+          assert.equal(Host.shouldHideCuaForScope(root, viewer), false);
+          Host.applyAgentPolicy(root, viewer, rules, { force: true });
+          assert.deepEqual(await schemaNames(viewer), ['cua']);
+          assert.equal(Host.shouldHideCuaForScope(root, viewer), false);
+          link.rebind(presetB.key);
+          assert.equal(tools.registrations.get('cua_run_code', viewer), undefined);
+          assert.equal(Host.readAgentState(viewer, Host.POLICY_VIEW).hideCuaPrompt, true);
+          assert.equal(Host.shouldHideCuaForScope(root, viewer), true);
+          const ordinary = register(presetB.ctx, 'fixture-ordinary', 'cua');
+          Host.applyAgentPolicy(root, viewer, manualOff, { force: true });
+          assert.ok(tools.get('cua', viewer), 'the scoped ordinary tool stays available');
+          assert.equal(tools.get('cua_run_code', viewer), undefined);
+          checkCuaVisibility(viewer, true, 'unrelated cua cannot keep the program skill');
+          const assembly = { sections: [{ name: 'computer-use:dsh-cua', text: 'Use cua_run_code' }] };
+          const guidance = () => Host.filterMcpPresentation(assembly, Host.readAgentState(viewer, Host.POLICY_VIEW), {
+            toolStep: pipeline.ToolStep.capture(tools, viewer),
+          }).sections;
+          assert.deepEqual(guidance(), []);
+          Host.applyAgentPolicy(root, viewer, manual, { force: true });
+          checkCuaVisibility(viewer, false, 'the real native entry keeps its skill');
+          assert.deepEqual(guidance(), assembly.sections);
+          await removeProgram();
+          checkCuaVisibility(viewer, true, 'the remaining ordinary tool does not provide computer use');
+          assert.deepEqual(guidance(), []);
+          await ordinary.dispose();
+          const without = await Host.buildInventory(root, rules);
+          assert.deepEqual(names(without.roleTools.other), []);
+          assert.deepEqual((await Host.buildEffective(root, rules, 'other')).hidden, []);
+          assert.deepEqual((await Host.buildEffective(root, manualOff, 'other')).hidden, []);
+          const shadow = register(presetB.ctx, 'fixture-ordinary', 'cua_run_code');
+          try {
+            Host.applyAgentPolicy(root, viewer, manualOff, { force: true });
+            assert.ok(tools.get('cua_run_code', viewer), 'the fallback cannot claim an unrelated preset tool');
+            assert.deepEqual((await Host.buildEffective(root, manualOff, 'other')).hidden, []);
+            checkCuaVisibility(viewer, true, 'a same-name replacement has no official guidance');
+          } finally {
+            await shadow.dispose();
+          }
+          let current = definition('cua_run_code');
+          const release = owner.tools.include({
+            get: name => name === current.name ? current : undefined,
+            getAll: () => [current],
+          });
+          try {
+            Host.applyAgentPolicy(root, viewer, manualOff, { force: true });
+            checkCuaVisibility(viewer, false, 'a distinct preset program is outside the global group');
+            current = definition('cua_run_code');
+            checkCuaVisibility(viewer, false, 'an in-place replacement keeps its own official skill');
+            assert.deepEqual(guidance(), assembly.sections);
+          } finally {
+            await release();
+          }
+          Host.applyAgentPolicy(root, viewer, Host.normalizeConfig({}), { force: true });
+          assert.equal(tools.get('cua_run_code', viewer), undefined);
+          assert.equal(Host.shouldHideCuaForScope(root, viewer), true);
+          console.log('PASS registry: preset CUA uses inherited registrations, never the unbound fallback');
+        } finally {
+          liveAgents.splice(liveAgents.indexOf(viewer), 1);
+          computerUse.providerName = undefined;
+          await removeProgram();
+          await raw.dispose();
+          await detach();
+          await removeDefault();
+          await removeService();
+        }
+      }
     }
     const { agent: switching, binding } = openAgent(presetA.key);
     assert.ok(executable('notes_status', switching));
@@ -528,8 +714,8 @@ try {
     await new Promise(setImmediate);
     assert.ok(tools.get('same_prefix_calendar', started), 'policy unload lifts a live session restriction');
     assert.equal(Host.readAgentState(started, Host.APPLIED), undefined);
-    lifecycle = root.plugin(lifecyclePlugin, { roles: { reviewer: { mode: 'open' } } });
-    await lifecycle.inertia;
+    lifecycle = usePlugin(root, lifecyclePlugin, { roles: { reviewer: { mode: 'open' } } });
+    await lifecycle.await();
     assert.equal(tools.get('same_prefix_calendar', started), undefined, 'reload restores the saved snapshot');
     register(root, 'dsh-example-notes', 'notes_list');
     register(root, '@vendor/calendar', 'calendar_status');
@@ -625,12 +811,12 @@ try {
       admissions = definition;
       return { stateOf: session => session.state };
     } });
-    const promptFiber = promptRoot.plugin(SystemPrompt, {});
+    const promptFiber = usePlugin(promptRoot, SystemPrompt, {});
     for (let attempt = 0; attempt < 30 && !promptRoot.get('systemPrompt'); attempt += 1) await new Promise(setImmediate);
     const promptService = promptRoot.get('systemPrompt');
     assert.ok(promptService, 'real SystemPrompt mounted');
-    const promptRegistry = promptRoot.plugin(Registry);
-    await promptRegistry.inertia;
+    const promptRegistry = usePlugin(promptRoot, Registry);
+    await promptRegistry.await();
     const promptTools = promptRoot.get('tools');
     if (pipeline) promptTools.setRoot(new pipeline.NativeToolRegistry());
     else promptTools.setExecutor({
@@ -639,8 +825,8 @@ try {
     const idaTool = 'mcp__ida__lookup';
     const sharedResourceTools = ['list_mcp_resources', 'list_mcp_resource_templates', 'read_mcp_resource'];
     register(promptRoot, '@deepseek-ai/dsh-mcp-client', idaTool, { serverName: 'ida' });
-    const resourceFiber = promptRoot.plugin(McpResources);
-    await resourceFiber.inertia;
+    const resourceFiber = usePlugin(promptRoot, McpResources);
+    await resourceFiber.await();
     const registerResource = (context, server, label) => context.get('mcpResources').register(server, {
       request: () => ({ resources: [{ uri: `fixture://${server}`, name: label }] }),
     });
@@ -658,8 +844,8 @@ try {
       serverSection('yakit', 'Fixture with resources only.'),
     ];
     let promptOwner;
-    const promptOwnerFiber = promptRoot.plugin({ inject: ['tools'], apply(ctx) { promptOwner = ctx; } });
-    await promptOwnerFiber.inertia;
+    const promptOwnerFiber = usePlugin(promptRoot, { inject: ['tools'], apply(ctx) { promptOwner = ctx; } });
+    await promptOwnerFiber.await();
     const mcpScopeKey = {};
     const mcpScope = createScope(promptOwner, mcpScopeKey);
     const mcpAgent = Object.assign(mcpScopeKey, { ctx: mcpScope.ctx });
@@ -842,7 +1028,7 @@ try {
         }
         const client = await import(pathToFileURL(installed.resolve('@deepseek-ai/dsh-mcp-client')).href);
         const manager = promptRoot.extend({ [entryKey]: { options: { name: '@deepseek-ai/dsh-mcp-manager' } } });
-        const fiber = manager.plugin(client, {
+        const fiber = usePlugin(manager, client, {
           serverName: 'library', toolLoading: 'on-demand', failOnStartupError: true,
           transport: 'stdio', command: process.execPath,
           args: ['-e', mcpFixtureSource('library', 'Library instructions.')],
@@ -1070,8 +1256,8 @@ try {
 
       const promptPlugin = { inject: ['tools'], apply: applyExposure };
       const rule = { roles: { reviewer: { mode: 'open', groups: { '@mcp/late-library': 'off' } } } };
-      promptPolicyFiber = promptRoot.plugin(promptPlugin, rule);
-      await promptPolicyFiber.inertia;
+      promptPolicyFiber = usePlugin(promptRoot, promptPlugin, rule);
+      await promptPolicyFiber.await();
       // Recreate the agent's policy in the managed plugin after the earlier reset.
       const policyContext = promptPolicyFiber.ctx;
       Host.applyAgentPolicy(policyContext, mcpAgent, Host.normalizeConfig(rule), { force: true });
@@ -1083,8 +1269,8 @@ try {
       assert.equal(promptTools.catalogRevision, revision, 'an instructions-only server does not register tools');
       await promptPolicyFiber.dispose();
       assert.ok(renderPrompt(await assembleStep()).includes('late-library'), 'policy unload restores host behavior');
-      promptPolicyFiber = promptRoot.plugin(promptPlugin, {});
-      await promptPolicyFiber.inertia;
+      promptPolicyFiber = usePlugin(promptRoot, promptPlugin, {});
+      await promptPolicyFiber.await();
       assert.ok(!renderPrompt(await assembleStep()).includes('late-library'), 'reload restores prompt-only policies');
       console.log('PASS registry: prompt-only policy handles late servers and survives plugin reload');
 
@@ -1129,11 +1315,11 @@ try {
         await promptPolicyFiber.dispose();
         promptPolicyFiber = undefined;
         const { default: SkillRegistry } = skillModule;
-        const skillFiber = promptRoot.plugin(SkillRegistry, {});
+        const skillFiber = usePlugin(promptRoot, SkillRegistry, {});
         for (let attempt = 0; attempt < 30 && !promptRoot.get('skills'); attempt += 1) await new Promise(setImmediate);
         let skillOwner;
-        const skillOwnerFiber = promptRoot.plugin({ inject: ['skills'], apply(ctx) { skillOwner = ctx; } });
-        await skillOwnerFiber.inertia;
+        const skillOwnerFiber = usePlugin(promptRoot, { inject: ['skills'], apply(ctx) { skillOwner = ctx; } });
+        await skillOwnerFiber.await();
         const skills = promptRoot.get('skills');
         assert.ok(skills, 'real SkillRegistry mounted');
         const removeCuaSkill = skills.register({
@@ -1177,8 +1363,8 @@ try {
         const prevSkillPresetImpl = activePresetImpl;
         activeAgentsList = () => [mcpAgent, openAgent, projectAgent];
         activePresetImpl = { composedPreset: (ctx) => skillPresetMap.get(scopeOf(ctx)) };
-        const skillPolicyFiber = promptRoot.plugin(promptPlugin, cuaRule);
-        await skillPolicyFiber.inertia;
+        const skillPolicyFiber = usePlugin(promptRoot, promptPlugin, cuaRule);
+        await skillPolicyFiber.await();
         try {
           Host.applyAgentPolicy(skillPolicyFiber.ctx, mcpAgent, Host.normalizeConfig(cuaRule), { force: true });
           Host.applyAgentPolicy(skillPolicyFiber.ctx, openAgent, Host.normalizeConfig(cuaRule), { force: true });
