@@ -58,6 +58,55 @@ function usePlugin(ctx, plugin, config) {
   return 'use' in ctx ? ctx.use(plugin, config) : ctx.plugin(plugin, config);
 }
 
+// Keep one provider live while the isolated provider drains. A lookup on the
+// root context would miss the outgoing owner and race its consumer's cleanup.
+async function testRegistryHandoff() {
+  const parent = new Context();
+  parent.provide('systemPrompt', { tools() { return () => {}; } });
+  const other = usePlugin(parent, ToolsService);
+  await other.await();
+  const unaffected = parent.get('tools')[Symbol.for('cordis.original')];
+  const ctx = parent.isolate('tools');
+  const original = usePlugin(ctx, ToolsService);
+  await original.await();
+  const { promise: paused, resolve: resume } = Promise.withResolvers();
+  let unloading = false;
+  const consumer = usePlugin(ctx, {
+    inject: ['tools'],
+    apply(owner) {
+      owner.effect(() => async () => {
+        unloading = true;
+        await paused;
+      });
+    },
+  });
+  await consumer.await();
+  const disposal = original.dispose();
+  let replacement;
+  try {
+    await new Promise(setImmediate);
+    assert.ok(unloading, 'the dependent keeps the outgoing service reserved');
+    assert.equal(ctx.get('tools'), undefined, 'the outgoing service is no longer visible');
+    replacement = usePlugin(ctx, Registry);
+    await new Promise(setImmediate);
+    assert.equal(ctx.get('tools'), undefined, 'registration waits for dependent cleanup');
+    resume();
+    await disposal;
+    await replacement.await();
+    assert.equal(typeof ctx.get('tools')?.toolCatalog, 'function');
+    assert.ok(parent.get('tools')[Symbol.for('cordis.original')] === unaffected,
+      'the other isolation realm keeps its own provider');
+  } finally {
+    resume();
+    await disposal;
+    await consumer.dispose();
+    await replacement?.dispose();
+    await other.dispose();
+  }
+}
+await testRegistryHandoff();
+console.log('PASS registry: hot enable waits for the outgoing tools service in its isolation realm');
+
 const root = new Context();
 root.provide('systemPrompt', { tools() { return () => {}; } });
 const registryFiber = usePlugin(root, Registry);

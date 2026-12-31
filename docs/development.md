@@ -131,7 +131,7 @@ README 的功能截图使用独立配置中的示例角色、插件和 MCP 服�
 
 CI 在 DSH `0.2.2-rc.5`、`0.3.0-rc.1` 至 `0.3.0-rc.5`、`0.4.0-alpha.1`、`0.4.0-rc.1`、`0.4.0-rc.2` 和 `0.4.1-alpha.1` 的独立 profile 中验证全新安装和保留规则升级。升级起点见 [CI 矩阵](../.github/workflows/publish-npm.yml)和 [package-smoke.mjs](../test/package-smoke.mjs)。测试让运行中的插件管理器移除旧版，用宿主选择 `standard` 角色，再安装并启用候选归档。先验证热启用结果与规则，再重启宿主核对持久化状态。0.3 和 0.4 集成测试还加载官方桌面认证模块，用随机测试凭据验证保存、回读和清理。
 
-Cordis 卸载工具服务时，普通查询已无法获取服务，但旧服务仍可能等待会话等依赖释放。此时直接构造 ToolsService 子类会报 `service "tools" has been registered`。注册入口通过非严格查询找到原服务，等待其所有者完成卸载。排查升级时应区分 pnpm 安装结果和插件管理器的 `enable` 结果。
+Cordis 卸载工具服务时，普通查询已无法获取服务，但旧服务仍可能等待会话等依赖释放。此时直接构造 ToolsService 子类会报 `service "tools" has been registered`。Cordis `4.3.1-alpha.2` 移除了 `get(name, false)` 的非严格查询语义。注册入口从当前隔离范围内的服务注册表读取旧实现，旧版 Cordis 仍通过非严格查询取得原服务。只有旧实现是宿主的 `ToolsService` 时才等待其所有者完成卸载。回归测试在另一个隔离范围保留可用的同名服务，确认热启用只等待当前范围内的旧服务。排查升级时应分别核对 pnpm 安装结果和插件管理器的 `enable` 结果。
 
 发布 Release 时，Actions 等全部矩阵验证通过，再通过 npm Trusted Publishing 发布 `0.3.0-rc.4` 任务验证过的 `.tgz`。稳定版使用 `latest`，预发行版使用 `next`。
 

@@ -407,14 +407,17 @@ class ToolExposureRegistry extends StepTools {
 
 // On hot enable, Cordis stops exposing the old service before its dependent
 // agents finish unloading. The name stays reserved until that fiber settles.
-// The traced service's .ctx belongs to the caller, so await the original owner.
+// Cordis 4.3.1-alpha.2 dropped get(name, false). Its scoped registry still
+// exposes the outgoing implementation. Older hosts return a traced service
+// whose .ctx belongs to the caller, so unwrap it before awaiting the owner.
 export default {
   name: 'ToolExposureRegistry',
   inject: ToolsService.inject,
   Config: ToolsService.Config,
   async apply(ctx, config) {
     if (!ctx.get('tools')) {
-      const previous = ctx.get('tools', false)?.[Symbol.for('cordis.original')];
+      const previous = ctx[Symbol.for('cordis.services')]?._getImpl?.('tools', false)?.value
+        ?? ctx.get('tools', false)?.[Symbol.for('cordis.original')];
       if (previous instanceof ToolsService) await previous.ctx.fiber.await();
     }
     const registry = new ToolExposureRegistry(ctx, config);
